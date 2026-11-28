@@ -1,108 +1,137 @@
-# P8 runner on the existing Apple build repository. Codex (worker for Command).
-name: P8 iPhone archives and simulator evidence
+# Last Car only. Build results already exist. Upload step must be explicitly approved.
+name: Last Car signed binary delivery
 on:
   workflow_dispatch:
     inputs:
-      games:
-        type: choice
-        required: false
-        default: 'lastcar,miner'
-        options:
-          - 'lastcar,miner'
-          - lastcar
-          - miner
-        description: Games in the staged overlay
       owner_word:
+        description: The explicit authorization for Apple upload
         type: string
-        required: false
-        default: ''
-        description: Message ID for an explicitly authorized App Store build upload
+        required: true
 permissions:
   contents: read
+  actions: read
 jobs:
-  iphone:
+  apple-delivery:
     runs-on: macos-26
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        app: ${{ fromJSON(inputs.games == 'lastcar' && '["lastcar"]' || inputs.games == 'miner' && '["miner"]' || '["lastcar","miner"]') }}
-    env:
-      APP_KEY: ${{ matrix.app }}
+    timeout-minutes: 52
     steps:
-      - name: Prepare the Xcode runner
-        run: |
-          set -euo pipefail
-          # runner.temp is not allowed in a job-level env (GitHub refused the dispatch, HTTP 422); set it here. Claude (Command), Nov 26 2026.
-          echo "P8_SOURCE=$RUNNER_TEMP/apple-source" >> "$GITHUB_ENV"
-          xcodebuild -version
-          command -v xcodegen || brew install xcodegen
-          python3 -m venv "$RUNNER_TEMP/p8env"
-          "$RUNNER_TEMP/p8env/bin/pip" install --quiet cryptography==50.0.1 Pillow==13.0.0
-      - name: Decrypt and check the exact release inputs
-        id: payload
+      - name: Verify the approved build artifact and decrypt locally
         env:
-          IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
           GH_TOKEN: ${{ github.token }}
-          DISPATCH_GAMES: ${{ inputs.games }}
-          DISPATCH_OWNER_WORD: ${{ inputs.owner_word }}
+          IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
+          OWNER_WORD: ${{ inputs.owner_word }}
         run: |
           set -euo pipefail
-          curl --fail --silent --show-error --retry 2 \
-            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw+json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/apple-port/ios-p8-20261125/ios_crypto.py?ref=$GITHUB_SHA" \
-            -o "$RUNNER_TEMP/ios_crypto.py"
-          "$RUNNER_TEMP/p8env/bin/python" "$RUNNER_TEMP/ios_crypto.py" receive "$P8_SOURCE"
-          cmp "$RUNNER_TEMP/ios_crypto.py" "$P8_SOURCE/release/ios_crypto.py"
-          "$RUNNER_TEMP/p8env/bin/python" - <<'PY'
-          from pathlib import Path
-          import json, os, re
-          plan = json.loads((Path(os.environ['P8_SOURCE'])/'release/plan.json').read_bytes())
-          games = os.environ['DISPATCH_GAMES'].split(',')
-          apps = plan['apps']
-          if games != plan['games'] or set(games) != apps.keys() or os.environ['APP_KEY'] not in apps:
-              raise SystemExit('Dispatch games do not match the staged overlay.')
-          word = os.environ['DISPATCH_OWNER_WORD']
-          upload = plan['upload_to_apple']
-          if upload:
-              if word != plan['owner_word'] or not re.fullmatch(r'(desk-hotline-|owner-relay-|hub-)[A-Za-z0-9-]+', word):
-                  raise SystemExit('Upload policy mismatch. -Upload needs the exact owner word.')
-              if 'lastcar' in apps and apps['lastcar']['version'] != '1.0.15':
-                  raise SystemExit('Upload requires Last Car 1.0.15.')
-              if 'miner' in apps and (apps['miner']['version'], apps['miner']['build']) != ('3.26', '28'):
-                  raise SystemExit('Upload requires Miner 3.26 (28).')
-          elif word:
-              raise SystemExit('Build-only overlay must use a build-only dispatch.')
-          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-              print('upload=' + str(upload).lower(), file=output)
+          test "$GITHUB_REPOSITORY" = "dot0m0peg-arch/ios-device-build-runner-20260929"
+          test "$OWNER_WORD" = "owner-relay-20261127-193738"
+          evidence="$RUNNER_TEMP/lastcar-source"
+          python3 -m venv "$RUNNER_TEMP/delivery-env"
+          "$RUNNER_TEMP/delivery-env/bin/pip" install --quiet cryptography==50.0.1
+          export ARTIFACT_ROOT="$evidence"
+          "$RUNNER_TEMP/delivery-env/bin/python" - <<'PY'
+          import hashlib,json,os,pathlib,subprocess
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=pathlib.Path(os.environ["ARTIFACT_ROOT"])
+          repo=os.environ["GITHUB_REPOSITORY"]
+          run=46182442191
+          head="b46d6693d7e511f59698e5dcd622679a196c77b8"
+          overlay="c52d2c4625bebfd5cbc90fdc9971c73b7f4a8af72be938d28500b7124065bdb5"
+          def require(ok,why):
+              if not ok: raise SystemExit(why)
+          def get(path):
+              return json.loads(subprocess.check_output(["gh","api",path],timeout=40))
+          result=get(f"repos/{repo}/actions/runs/{run}")
+          require((result["head_sha"], result["run_attempt"], result["conclusion"])==(head,1,"success"),"Original signed build did not pass.")
+          listing=get(f"repos/{repo}/actions/runs/{run}/artifacts")
+          rows=[a for a in listing["artifacts"] if a["name"]=="p8-lastcar-encrypted" and not a["expired"]]
+          require(len(rows)==1 and rows[0]["id"]==15279381563,"Encrypted artifact was replaced.")
+          subprocess.run(["gh","run","download",str(run),"--repo",repo,"--name","p8-lastcar-encrypted","--dir",str(root)],check=True,timeout=180)
+          key=AESGCM(bytes.fromhex(os.environ["IPA_KEY_HEX"].strip()))
+          def decrypt(path):
+              e=(root/(path+".aesgcm")).read_bytes()
+              return key.decrypt(e[:12],e[12:],None)
+          receipt=decrypt("lastcar-runner-receipt.json")
+          native=json.loads(receipt)
+          app=native["app"]
+          require((app["app_id"],app["bundle"],app["version"],str(app["build"]))==("6836583400","com.connor.lastcarupright","1.0.15","15"),"Wrong app identity.")
+          require(native["runner_commit"]==head and native["overlay_sha256"]==overlay and native["upload_to_apple"] is False and native["checked_game_files"]==796,"Archive proof changed.")
+          require(all(native["screenshots"][b]["touch_save_relaunch"]=="PASS" for b in ("store","small")),"Native gate incomplete.")
+          package_name="LastCarUpright-1.0.15-15.ipa"
+          require(native["ipa"]==package_name and native["ipa_sha256"]=="3261d961b2f63f385aa9c4f273e6508f45c5a6fb54f84a9360b8dd03b57808a7","Different IPA than the independently verified candidate.")
+          package=decrypt(package_name)
+          require(hashlib.sha256(package).hexdigest()==native["ipa_sha256"],"Signed IPA hash changed.")
+          (root/"native-receipt.json").write_bytes(receipt)
+          (root/package_name).write_bytes(package)
+          print("Exact approved Last Car App Store archive and native tests verified.")
           PY
-      - name: Exercise two iPhones, archive and verify the signed IPA
+      - name: Validate and send that signed IPA only to Apple
         env:
-          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
-          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
-        run: '"$RUNNER_TEMP/p8env/bin/python" "$P8_SOURCE/release/run_ios.py" build'
-      - name: Validate and upload on the owner word
-        if: ${{ steps.payload.outputs.upload == 'true' }}
-        env:
+          OWNER_WORD: ${{ inputs.owner_word }}
           APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
           APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
           APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
-        run: '"$RUNNER_TEMP/p8env/bin/python" "$P8_SOURCE/release/run_ios.py" upload'
-      - name: Encrypt signed packages and simulator evidence
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/delivery-env/bin/python" - <<'PY'
+          import hashlib,json,os,pathlib,re,subprocess,tempfile
+          temp=pathlib.Path(os.environ["RUNNER_TEMP"])
+          word=os.environ["OWNER_WORD"]
+          if word!="owner-relay-20261127-193738": raise SystemExit("Apple upload is not authorized.")
+          native=json.loads((temp/"lastcar-source/native-receipt.json").read_bytes())
+          ipa=temp/"lastcar-source/LastCarUpright-1.0.15-15.ipa"
+          if hashlib.file_digest(ipa.open("rb"),"sha256").hexdigest()!="3261d961b2f63f385aa9c4f273e6508f45c5a6fb54f84a9360b8dd03b57808a7":
+              raise SystemExit("The IPA changed before delivery.")
+          out=temp/"lastcar-delivery"
+          out.mkdir()
+          key_id=os.environ["APPLE_STORE_CONNECT_KEY_ID"]
+          if not re.fullmatch(r"[A-Z0-9]+",key_id):
+              raise SystemExit("Unexpected key ID format.")
+          with tempfile.TemporaryDirectory(prefix="lastcar-altool-",dir=temp) as directory:
+              key=pathlib.Path(directory)/f"AuthKey_{key_id}.p8"
+              key.write_text(os.environ["APPLE_STORE_CONNECT_PRIVATE_KEY"],encoding="utf-8")
+              key.chmod(0o600)
+              cli=["xcrun","altool","-f",str(ipa),"--type","ios","--apiKey",key_id,
+                   "--apiIssuer",os.environ["APPLE_STORE_CONNECT_ISSUER_ID"],"--output-format","json"]
+              env=dict(os.environ,API_PRIVATE_KEYS_DIR=directory)
+              for action in ("validate-app","upload-app"):
+                  result=subprocess.run(cli+["--"+action],env=env,capture_output=True,timeout=1200)
+                  (out/f"lastcar-{action}.json").write_bytes(result.stdout)
+                  if result.returncode:
+                      raise SystemExit(f"Apple altool {action} failed with exit {result.returncode}. Inspect encrypted evidence.")
+              apple=json.loads((out/"lastcar-upload-app.json").read_bytes())
+              delivery=apple.get("delivery-uuid") or apple.get("details",{}).get("delivery-uuid")
+              if not isinstance(delivery,str) or not re.fullmatch(r"[a-fA-F0-9-]{36}",delivery):
+                  raise SystemExit("No verified Apple delivery UUID. Check App Store Connect before retrying.")
+              proof={**native,"archive_runner_commit":native["runner_commit"],"delivery_runner_commit":os.environ["GITHUB_SHA"],
+                     "delivery_archive_workflow":46182442191,"upload_to_apple":True,"owner_word":word,
+                     "apple_delivery_uuid":delivery}
+              (out/"lastcar-runner-receipt.json").write_text(json.dumps(proof,indent=2)+"\n",encoding="utf-8")
+              print("Apple accepted the exact IPA upload. Delivery UUID "+delivery)
+          PY
+      - name: Encrypt only the Apple delivery receipts
         if: always()
         env:
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
         run: |
           set -euo pipefail
-          if [[ -f "$RUNNER_TEMP/ios_crypto.py" && -x "$RUNNER_TEMP/p8env/bin/python" ]]; then
-            "$RUNNER_TEMP/p8env/bin/python" "$RUNNER_TEMP/ios_crypto.py" artifacts "$RUNNER_TEMP/release-output" "$RUNNER_TEMP/encrypted-release"
+          if [[ -d "$RUNNER_TEMP/lastcar-delivery" ]]; then
+            "$RUNNER_TEMP/delivery-env/bin/python" - <<'PY'
+          import os,pathlib
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          temp=pathlib.Path(os.environ["RUNNER_TEMP"])
+          source=temp/"lastcar-delivery"
+          out=temp/"lastcar-delivery-encrypted"
+          out.mkdir()
+          a=AESGCM(bytes.fromhex(os.environ["IPA_KEY_HEX"].strip()))
+          for p in source.glob("*.json"):
+              nonce=os.urandom(12)
+              (out/(p.name+".aesgcm")).write_bytes(nonce+a.encrypt(nonce,p.read_bytes(),None))
+          PY
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: p8-${{ matrix.app }}-encrypted
-          path: ${{ runner.temp }}/encrypted-release/*.aesgcm
+          name: lastcar-apple-delivery-encrypted
+          path: ${{ runner.temp }}/lastcar-delivery-encrypted/*.aesgcm
           retention-days: 7
           if-no-files-found: ignore
-
