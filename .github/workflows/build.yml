@@ -1,42 +1,78 @@
 # P8 runner on the existing Apple build repository. Codex (worker for Command).
-name: P8 iPhone archives and simulator evidence
+# Private SDK27 review revisions. Codex (worker for Command).
+# Independent iPhone review corrections. Codex (worker for Command).
+# Public-repo assertion for the build-only canary. Claude (Command), Nov 29 2026.
+name: Last Car iPhone exact A26 SDK 27 canary - no upload
 on:
-  workflow_dispatch:
-    inputs:
-      games:
-        type: choice
-        required: false
-        default: 'lastcar,miner'
-        options:
-          - 'lastcar,miner'
-          - lastcar
-          - miner
-        description: Games in the staged overlay
-      owner_word:
-        type: string
-        required: false
-        default: ''
-        description: Message ID for an explicitly authorized App Store build upload
+  workflow_dispatch: {}
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash
 jobs:
   iphone:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        app: ${{ fromJSON(inputs.games == 'lastcar' && '["lastcar"]' || inputs.games == 'miner' && '["miner"]' || '["lastcar","miner"]') }}
     env:
-      APP_KEY: ${{ matrix.app }}
+      APP_KEY: lastcar
+      A26_SOURCE_COMMIT: b46d6693d7e511f59698e5dcd622679a196c77b8
+      A26_OVERLAY_SHA256: c52d2c4625bebfd5cbc90fdc9971c73b7f4a8af72be938d28500b7124065bdb5
+      A26_MANIFEST_SHA256: 59fc579c1fe7b7b2b81970cd54791bdfbcdbc9fd58f3a23a9e91fbcd4651cf0a
     steps:
+      - name: Assert exact SDK 27 toolchain
+        shell: bash
+        env:
+          # Claude (Command), Nov 29 2026: the approved A26 route is this PUBLIC repository with an AES-GCM encrypted payload and
+          # encrypted evidence (billable 0 ms on its Mac runs, read Nov 29). The private-repository assertion is replaced by an exact-repository one.
+          RUN_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$RUN_REPOSITORY" = dot0m0peg-arch/ios-device-build-runner-20260929
+          python3 - <<'PY'
+          import datetime, json, os, pathlib, re, subprocess
+
+          pin = json.loads('{"developer_dir": "/Applications/Xcode_27.2.app/Contents/Developer", "iphoneos_sdk": "27.2", "iphonesimulator_sdk": "27.2", "minimum_upload_sdk_major": 27, "policy": "Exact stable allowlist; missing or mismatched tools fail without fallback.", "provenance": {"checked_on": "2026-11-27 America/New_York", "github_image_reference": "https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md", "snake_run": "44672326430", "sophia_run": "45719509494"}, "runner_label": "xcode-27", "schema_version": 1, "xcode_build": "27B52", "xcode_version": "27.2"}')
+          developer = pathlib.Path(pin['developer_dir'])
+          if not (developer / 'usr/bin/xcodebuild').is_file():
+              raise SystemExit('Required stable Xcode is absent; no fallback is permitted.')
+          env = dict(os.environ, DEVELOPER_DIR=str(developer))
+          def read(command):
+              return subprocess.run(command, env=env, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+          info = read([str(developer / 'usr/bin/xcodebuild'), '-version'])
+          version = re.search(r'^Xcode (\S+)$', info, re.M)
+          build = re.search(r'^Build version (\S+)$', info, re.M)
+          device = read(['/usr/bin/xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
+          simulator = read(['/usr/bin/xcrun', '--sdk', 'iphonesimulator', '--show-sdk-version'])
+          observed = (version.group(1) if version else None, build.group(1) if build else None, device, simulator)
+          expected = (pin['xcode_version'], pin['xcode_build'], pin['iphoneos_sdk'], pin['iphonesimulator_sdk'])
+          if observed != expected:
+              raise SystemExit(f'SDK allowlist mismatch: observed {observed}, expected {expected}.')
+          for sdk, platform in (('iphoneos', 'iPhoneOS'), ('iphonesimulator', 'iPhoneSimulator')):
+              sdk_path = pathlib.Path(read(['/usr/bin/xcrun', '--sdk', sdk, '--show-sdk-path'])).resolve(strict=True)
+              sdk_root = developer / 'Platforms' / (platform + '.platform') / 'Developer/SDKs'
+              if not sdk_path.is_dir() or not sdk_path.is_relative_to(sdk_root.resolve(strict=True)) or not sdk_path.is_relative_to(developer.resolve(strict=True)):
+                  raise SystemExit(f'{sdk} resolves outside its pinned platform: {sdk_path}.')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              output.write('DEVELOPER_DIR=' + str(developer) + '\n')
+          receipt = dict(by='Codex (worker for Command)', scope='toolchain_selection_only',
+                         observed_at_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                         xcode_version=observed[0], xcode_build=observed[1], iphoneos_sdk=device, iphonesimulator_sdk=simulator,
+                         developer_dir=str(developer), image_version=os.environ.get('ImageVersion'),
+                         workflow_commit=os.environ.get('GITHUB_SHA'), native_acceptance='not_run')
+          output_dir = pathlib.Path(os.environ['RUNNER_TEMP']) / 'release-output'
+          output_dir.mkdir()
+          path = output_dir / 'sdk27-toolchain.json'
+          with path.open('x', encoding='utf-8') as output:
+              json.dump(receipt, output, indent=2)
+          print(f'Selected Xcode {observed[0]} ({observed[1]}), iPhoneOS {device}, iPhoneSimulator {simulator}.')
+          PY
       - name: Prepare the Xcode runner
         run: |
           set -euo pipefail
           # runner.temp is not allowed in a job-level env (GitHub refused the dispatch, HTTP 422); set it here. Claude (Command), Nov 26 2026.
           echo "P8_SOURCE=$RUNNER_TEMP/apple-source" >> "$GITHUB_ENV"
-          xcodebuild -version
+          "$DEVELOPER_DIR/usr/bin/xcodebuild" -version
           command -v xcodegen || brew install xcodegen
           python3 -m venv "$RUNNER_TEMP/p8env"
           "$RUNNER_TEMP/p8env/bin/pip" install --quiet cryptography==50.0.1 Pillow==13.0.0
@@ -45,64 +81,357 @@ jobs:
         env:
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
           GH_TOKEN: ${{ github.token }}
-          DISPATCH_GAMES: ${{ inputs.games }}
-          DISPATCH_OWNER_WORD: ${{ inputs.owner_word }}
+          DISPATCH_GAMES: lastcar
+          DISPATCH_OWNER_WORD: ''
         run: |
           set -euo pipefail
           curl --fail --silent --show-error --retry 2 \
             -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw+json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/apple-port/ios-p8-20261125/ios_crypto.py?ref=$GITHUB_SHA" \
-            -o "$RUNNER_TEMP/ios_crypto.py"
-          "$RUNNER_TEMP/p8env/bin/python" "$RUNNER_TEMP/ios_crypto.py" receive "$P8_SOURCE"
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/apple-port/ios-p8-20261125/ios_crypto.py?ref=$A26_SOURCE_COMMIT" \
+            -o "$RUNNER_TEMP/ios_crypto.py.incoming"
+          printf '%s  %s\n' '6e495dc5267e9135d46111492b855c5bdf6e5c88382d46e82e0c41af1cbe6766' \
+            "$RUNNER_TEMP/ios_crypto.py.incoming" | shasum -a 256 -c -
+          mv "$RUNNER_TEMP/ios_crypto.py.incoming" "$RUNNER_TEMP/ios_crypto.py"
+          GITHUB_SHA="$A26_SOURCE_COMMIT" "$RUNNER_TEMP/p8env/bin/python" "$RUNNER_TEMP/ios_crypto.py" receive "$P8_SOURCE"
           cmp "$RUNNER_TEMP/ios_crypto.py" "$P8_SOURCE/release/ios_crypto.py"
           "$RUNNER_TEMP/p8env/bin/python" - <<'PY'
+          import hashlib, json, os
           from pathlib import Path
-          import json, os, re
-          plan = json.loads((Path(os.environ['P8_SOURCE'])/'release/plan.json').read_bytes())
+
+          release = Path(os.environ['P8_SOURCE']) / 'release'
+          if (release / 'overlay-sha256.txt').read_text().strip() != os.environ['A26_OVERLAY_SHA256']:
+              raise SystemExit('Decrypted overlay is not exact A26.')
+          for file, expected in {
+              'run_ios.py': '0957a66d8b20bc17b0da0f784d58962de59bb23003cc6a6512d1243e12372ead',
+              'lastcar-manifest.json': os.environ['A26_MANIFEST_SHA256'],
+          }.items():
+              if hashlib.sha256((release / file).read_bytes()).hexdigest() != expected:
+                  raise SystemExit(f'Exact A26 input mismatch: {file}.')
+          plan = json.loads((release / 'plan.json').read_bytes())
           games = os.environ['DISPATCH_GAMES'].split(',')
           apps = plan['apps']
           if games != plan['games'] or set(games) != apps.keys() or os.environ['APP_KEY'] not in apps:
               raise SystemExit('Dispatch games do not match the staged overlay.')
           word = os.environ['DISPATCH_OWNER_WORD']
           upload = plan['upload_to_apple']
-          if upload:
-              if word != plan['owner_word'] or not re.fullmatch(r'(desk-hotline-|owner-relay-|hub-)[A-Za-z0-9-]+', word):
-                  raise SystemExit('Upload policy mismatch. -Upload needs the exact owner word.')
-              if 'lastcar' in apps and apps['lastcar']['version'] != '1.0.15':
-                  raise SystemExit('Upload requires Last Car 1.0.15.')
-              if 'miner' in apps and (apps['miner']['version'], apps['miner']['build']) != ('3.26', '28'):
-                  raise SystemExit('Upload requires Miner 3.26 (28).')
-          elif word:
-              raise SystemExit('Build-only overlay must use a build-only dispatch.')
-          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-              print('upload=' + str(upload).lower(), file=output)
+          if upload is not False or word or plan.get('owner_word'):
+              raise SystemExit('This isolated Last Car canary only permits the verified Last Car build-only plan.')
           PY
       - name: Exercise two iPhones, archive and verify the signed IPA
         env:
           APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
           APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
-        run: '"$RUNNER_TEMP/p8env/bin/python" "$P8_SOURCE/release/run_ios.py" build'
-      - name: Validate and upload on the owner word
-        if: ${{ steps.payload.outputs.upload == 'true' }}
-        env:
-          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
-          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
-          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
-        run: '"$RUNNER_TEMP/p8env/bin/python" "$P8_SOURCE/release/run_ios.py" upload'
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/p8env/bin/python" - <<'PY'
+          import importlib.util, json, os
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location('a26_native', Path(os.environ['P8_SOURCE']) / 'release/run_ios.py')
+          lane = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(lane)
+          pin = json.loads((lane.OUTPUT / 'sdk27-toolchain.json').read_bytes())
+          sdk = pin['iphonesimulator_sdk']
+          runtime_id = 'com.apple.CoreSimulator.SimRuntime.iOS-' + sdk.replace('.', '-')
+          store = 'iPhone 17 Pro Max'  # Exact 2868x1320 geometry from the A26 native receipt.
+          compact = {'iPhone SE (2nd generation)', 'iPhone SE (3rd generation)', 'iPhone 16e'}
+          native_sim, native_run, native_discover = lane.sim, lane.run, lane.runtimes_and_models
+          native_create, native_validate = lane.create_model, lane.validate_frames
+          devices = {}
+          runtime_evidence = {'devices': devices}
+          privacy_scene = '07-privacy-after-scroll'
+
+          def pinned_inventory(*args, **kwargs):
+              result = native_sim(*args, **kwargs)
+              if args == ('list', 'runtimes', '--json'):
+                  data = json.loads(result)
+                  matches = [row for row in data['runtimes'] if row.get('identifier') == runtime_id
+                             and row.get('version') in (sdk, sdk + '.0') and row.get('isAvailable') is True]
+                  lane.require(len(matches) == 1, f'Exact usable runtime {runtime_id} is required, no fallback.')
+                  row = matches[0]
+                  lane.require(isinstance(row.get('buildversion'), str) and row['buildversion'].strip(), 'No build version in exact runtime inventory.')
+                  runtime_evidence.update(identifier=runtime_id, version=row['version'], build=row['buildversion'])
+                  data['runtimes'] = matches
+                  return json.dumps(data)
+              return result
+
+          def approved_models():
+              runtime, models = native_discover()
+              allowed = [model for model in models if model['name'] in compact | {store}]
+              names = {model['name'] for model in allowed}
+              lane.require(store in names and bool(names & compact),
+                           'Exact runtime must support the proven store model and at least one compact model.')
+              return runtime, allowed
+
+          def pinned_build(args, *pos, **kwargs):
+              if args[0] == 'xcodebuild' and args[-1] in ('test', 'archive'):
+                  if args[-1] == 'test':
+                      udid = args[args.index('-destination') + 1].removeprefix('id=')
+                      target = next(device for device in devices.values() if device['udid'] == udid)
+                      target['log_start'] = lane.LOG.stat().st_size
+                  target_sdk = 'iphonesimulator' + sdk if args[-1] == 'test' else 'iphoneos' + pin['iphoneos_sdk']
+                  args = [args[0], '-sdk', target_sdk, *args[1:]]
+              if args[0] == 'xcodebuild':
+                  args = [Path(os.environ['DEVELOPER_DIR']) / 'usr/bin/xcodebuild', *args[1:]]
+              elif args[0] == 'xcrun':
+                  args = ['/usr/bin/xcrun', *args[1:]]
+              return native_run(args, *pos, **kwargs)
+
+          def create_case(runtime, models, case):
+              allowed = {store} if case == 'store' else compact
+              candidates = [m for m in models if m['name'] in allowed]
+              udid, model = native_create(runtime, candidates, case)
+              devices[case] = {'udid': udid, 'model': model, 'device_type': next(m['identifier'] for m in candidates if m['name'] == model)}
+              return udid, model
+
+          def verify_journey(attachments, rows, case, scenes=None):
+              import plistlib, re
+              device = devices[case]
+              entries = json.loads(lane.sim('list', 'devices', '--json', capture=True))['devices']
+              booted = [d for d in entries.get(runtime_id, []) if d['udid'].lower() == device['udid'].lower()
+                        and d['state'] == 'Booted' and d.get('deviceTypeIdentifier') == device['device_type']]
+              lane.require(len(booted) == 1, f'{case}: test destination model or booted runtime mismatch.')
+              app_path = Path(lane.sim('get_app_container', device['udid'], lane.BUNDLE, 'app', capture=True).strip())
+              info = plistlib.loads((app_path / 'Info.plist').read_bytes())
+              lane.require((info['CFBundleIdentifier'], info['CFBundleExecutable'], info['CFBundleShortVersionString'], info['CFBundleVersion'],
+                            info['DTPlatformName'], info['DTSDKName'], info['DTXcodeBuild'])
+                           == (lane.BUNDLE, lane.APP['product'], lane.APP['version'], lane.APP['build'], 'iphonesimulator', 'iphonesimulator' + sdk, pin['xcode_build']),
+                           f'{case}: installed simulator product identity or SDK mismatch.')
+              binary = app_path / info['CFBundleExecutable']
+              archs = lane.run(['xcrun', 'lipo', '-archs', binary], 'read simulator architectures', capture=True).split()
+              lane.require(bool(archs), f'{case}: no simulator architecture.')
+              proof = lane.OUTPUT / f'lastcar-{case}-sim-build.txt'
+              for arch in archs:
+                  output = lane.run(['xcrun', 'vtool', '-arch', arch, '-show-build', binary], 'read simulator build version', capture=True)
+                  def fields(key):
+                      return re.findall(r'^\s*' + key + r'\s+(\S+)\s*$', output, re.M)
+                  lane.require(fields('cmd') == ['LC_BUILD_VERSION'] and fields('platform') in (['IOSSIMULATOR'], ['7'])
+                               and fields('sdk') in ([sdk], [sdk + '.0']), f'{case}/{arch}: simulator platform or SDK mismatch.')
+                  with proof.open('a', encoding='utf-8') as stream:
+                      print(arch, output, sep='\n', file=stream)
+              device.update(sdk=info['DTSDKName'], archs=archs, binary_sha256=lane.digest(binary), build_log_sha256=lane.digest(proof))
+              expected = list(lane.PLAN['scenes'] if scenes is None else scenes)
+              with lane.LOG.open('rb') as log:
+                  log.seek(device.pop('log_start'))
+                  no_scroll = b'skipping 07-privacy-after-scroll because the Privacy pane did not need to scroll.' in log.read()
+              captured = bool(lane.matching_frame_rows(rows, privacy_scene))
+              lane.require(captured != no_scroll, f'{case}: ambiguous or missing Privacy end evidence.')
+              if captured:
+                  expected.append(privacy_scene)
+              device['privacy_end_frame'] = privacy_scene if captured else '05-text-menu'
+              return native_validate(attachments, rows, case, expected)
+
+          lane.sim, lane.run, lane.runtimes_and_models = pinned_inventory, pinned_build, approved_models
+          lane.create_model, lane.validate_frames = create_case, verify_journey
+          # The unchanged XCTest already captures these; require them in addition to the original five.
+          lane.PLAN['scenes'] += ['06-car-chooser', '08-garage']
+          try:
+              lane.build()
+          except Exception as error:
+              with lane.LOG.open('a', encoding='utf-8') as log:
+                  print(f'FAIL: {error}', file=log)
+              raise
+          runtime_evidence.update(by='Codex (worker for Command)', store=store,
+                                  compact_models=sorted(compact), scenes=lane.PLAN['scenes'])
+          lane.json_write(lane.OUTPUT / 'lastcar-sdk27-runtime.json', runtime_evidence)
+          PY
+      - name: Verify built IPA SDK, native entry and two simulator receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/p8env/bin/python" - <<'PY'
+          import hashlib, json, os, pathlib, plistlib, re, subprocess, zipfile
+          from PIL import Image
+
+          source = pathlib.Path(os.environ['P8_SOURCE'])
+          temp = pathlib.Path(os.environ['RUNNER_TEMP'])
+          output_dir = temp / 'release-output'
+          pin = json.loads((output_dir / 'sdk27-toolchain.json').read_bytes())
+          if (pin['xcode_version'], pin['xcode_build'], pin['iphoneos_sdk'], pin['iphonesimulator_sdk']) != ('27.2', '27B52', '27.2', '27.2'):
+              raise SystemExit('Unexpected toolchain receipt.')
+          slug = os.environ['APP_KEY']
+          plan = json.loads((source / 'release/plan.json').read_bytes())
+          app = plan['apps'][slug]
+          project = json.loads((source / 'project.json').read_bytes())
+          minimum = str(project['targets'][app['product'] + '-iOS']['deploymentTarget'])
+          ipa = output_dir / f"{app['product']}-{app['version']}-{app['build']}.ipa"
+          prefix = f"Payload/{app['product']}.app/"
+          def digest(path):
+              with path.open('rb') as stream:
+                  return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+          with zipfile.ZipFile(ipa) as archive:
+              if archive.namelist().count(prefix + 'Info.plist') != 1:
+                  raise SystemExit('Expected one main application plist.')
+              info = plistlib.loads(archive.read(prefix + 'Info.plist'))
+              expected = {'CFBundleIdentifier': app['bundle'], 'CFBundleShortVersionString': app['version'],
+                          'CFBundleVersion': app['build'],
+                          'DTPlatformName': 'iphoneos', 'CFBundleSupportedPlatforms': ['iPhoneOS'],
+                          'DTXcodeBuild': pin['xcode_build'], 'DTSDKName': 'iphoneos' + pin['iphoneos_sdk']}
+              for field, value in expected.items():
+                  if info.get(field) != value:
+                      raise SystemExit(f'Built app {field} mismatch: {info.get(field)!r} != {value!r}.')
+              defaults = project['targets'][app['product'] + '-iOS']['info']['properties']
+              if (info.get('UILaunchScreen') != defaults['UILaunchScreen']
+                      or info.get('UIApplicationSceneManifest') != defaults['UIApplicationSceneManifest']
+                      or info['UIApplicationSceneManifest'].get('UIApplicationSupportsMultipleScenes') is not False):
+                  raise SystemExit('Built app has lost the A26 native launch-screen or scene declaration.')
+              name = info['CFBundleExecutable']
+              if name != app['product'] or archive.namelist().count(prefix + name) != 1:
+                  raise SystemExit('Unexpected executable name.')
+              executable_bytes = archive.read(prefix + name)
+          binary = temp / 'p8-verify-ipa' / prefix / name
+          if hashlib.sha256(executable_bytes).hexdigest() != digest(binary):
+              raise SystemExit('Executable inspected by vtool differs from the output IPA.')
+
+          def read(*args):
+              return subprocess.run(['/usr/bin/xcrun', *args, str(binary)], check=True, capture_output=True,
+                                    text=True, timeout=60).stdout
+
+          def normalized(value):
+              if not re.fullmatch(r'\d+(?:\.\d+){0,2}', value):
+                  raise SystemExit(f'Invalid OS version: {value!r}.')
+              return tuple((list(map(int, value.split('.'))) + [0, 0])[:3])
+
+          if normalized(str(info.get('MinimumOSVersion', '0'))) != normalized(minimum):
+              raise SystemExit('Built app minimum iOS differs from the source target.')
+          slices = {}
+          archs = read('lipo', '-archs').split()
+          if not archs or any(arch not in ('arm64', 'arm64e') for arch in archs) or len(set(archs)) != len(archs):
+              raise SystemExit(f'Unexpected iOS executable architectures: {archs}.')
+          for arch in archs:
+              version_info = read('vtool', '-arch', arch, '-show-build')
+              def one(pattern):
+                  fields = re.findall(pattern, version_info, re.M)
+                  return fields[0] if len(fields) == 1 else None
+              sdk = one(r'^\s*sdk\s+(\d+(?:\.\d+){1,2})\s*$')
+              platform = one(r'^\s*platform\s+(\S+)\s*$')
+              minos = one(r'^\s*minos\s+(\d+(?:\.\d+){1,2})\s*$')
+              if (not one(r'^\s*cmd\s+(LC_BUILD_VERSION)\s*$') or not sdk or not minos
+                      or platform not in ('IOS', '2') or normalized(sdk) != normalized(pin['iphoneos_sdk'])
+                      or normalized(minos) != normalized(minimum)):
+                  raise SystemExit(f'{arch}: Mach-O LC_BUILD_VERSION is not exact device SDK and minimum iOS.')
+              commands = read('otool', '-arch', arch, '-l')
+              entries = re.findall(r'^\s*cmd\s+LC_MAIN[ \t]*\n\s*cmdsize\s+24[ \t]*\n\s*entryoff\s+([0-9]+)[ \t]*$', commands, re.M)
+              thin = binary
+              if executable_bytes[:4].hex() in ('cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca'):
+                  thin = temp / f'{slug}-entry-{arch}'
+                  subprocess.run(['/usr/bin/xcrun', 'lipo', str(binary), '-thin', arch, '-output', str(thin)], check=True, timeout=60)
+              slice_size = thin.stat().st_size
+              with thin.open('rb') as image:
+                  header = image.read(16)
+              if header[:4].hex() != 'cffaedfe' or int.from_bytes(header[12:16], 'little') != 2:
+                  raise SystemExit(f'{arch}: expected a 64-bit Mach-O MH_EXECUTE slice.')
+              entry = int(entries[0]) if len(entries) == 1 else -1
+              valid = False
+              for command in re.split(r'(?m)^Load command \d+[ \t]*$', commands):
+                  segment, *sections = re.split(r'(?m)^[ \t]*Section[ \t]*$', command)
+                  if not re.search(r'(?m)^\s*cmd\s+LC_SEGMENT_64\s*$', segment) or not re.search(r'(?m)^\s*segname\s+__TEXT\s*$', segment):
+                      continue
+                  protection = re.search(r'(?m)^\s*initprot\s+(0x[0-9a-fA-F]+|[rwx-]{3})\s*$', segment)
+                  if not protection:
+                      continue
+                  prot = protection[1]
+                  if not (int(prot, 16) & 4 if prot.startswith('0x') else 'x' in prot):
+                      continue
+                  fileoff = int(re.search(r'(?m)^\s*fileoff\s+(\d+)\s*$', segment)[1])
+                  filesize = int(re.search(r'(?m)^\s*filesize\s+(\d+)\s*$', segment)[1])
+                  for section in sections:
+                      if not re.search(r'(?m)^\s*sectname\s+__text\s*$', section) or not re.search(r'(?m)^\s*segname\s+__TEXT\s*$', section):
+                          continue
+                      start = int(re.search(r'(?m)^\s*offset\s+(\d+)\s*$', section)[1])
+                      size = int(re.search(r'(?m)^\s*size\s+(0x[0-9a-fA-F]+|\d+)\s*$', section)[1], 0)
+                      valid |= fileoff == 0 and start <= entry < start + size <= filesize <= slice_size
+              if not valid or entry <= 0 or entry % 4:
+                  raise SystemExit(f'{arch}: no valid native LC_MAIN entry point.')
+              slices[arch] = {'sdk': sdk, 'platform': platform, 'minimum_os': minos, 'entryoff': int(entries[0])}
+              proof = output_dir / f'lastcar-{arch}-load-commands.txt'
+              proof.write_text(version_info + '\n' + commands, encoding='utf-8')
+              slices[arch]['load_commands_sha256'] = digest(proof)
+
+          ipa_sha256 = digest(ipa)
+          runtime = json.loads((output_dir / 'lastcar-sdk27-runtime.json').read_bytes())
+          native_path = output_dir / 'lastcar-runner-receipt.json'
+          native = json.loads(native_path.read_bytes())
+          sim = native['screenshots']
+          if (native['app'] != app or native['ipa'] != ipa.name or native['ipa_sha256'] != ipa_sha256
+                  or native['signed']['sdk'] != info['DTSDKName'] or native['upload_to_apple'] is not False
+                  or native['runner_commit'] != os.environ['GITHUB_SHA'] or native['checked_game_files'] != 796
+                  or native['overlay_sha256'] != os.environ['A26_OVERLAY_SHA256'] or sim['runtime'] != runtime['identifier']):
+              raise SystemExit('Signed IPA, exact A26 payload, or native test receipt provenance mismatch.')
+          runtime_id = 'com.apple.CoreSimulator.SimRuntime.iOS-27-2'
+          expected_scenes = plan['scenes'] + ['06-car-chooser', '08-garage']
+          if (runtime['identifier'] != runtime_id or runtime.get('version') not in ('27.2', '27.2.0')
+                  or not isinstance(runtime.get('build'), str) or not runtime['build'].strip()
+                  or runtime['scenes'] != expected_scenes or runtime['devices']['store']['udid'] == runtime['devices']['small']['udid']):
+              raise SystemExit('Simulator runtime, destinations or required scenes differ from the A26 canary.')
+          for case, models in (('store', ['iPhone 17 Pro Max']), ('small', ['iPhone SE (2nd generation)', 'iPhone SE (3rd generation)', 'iPhone 16e'])):
+              row = sim[case]
+              device = runtime['devices'][case]
+              privacy = device['privacy_end_frame']
+              if (row['model'] not in models or row['model'] != device['model'] or row['touch_save_relaunch'] != 'PASS'
+                      or device['sdk'] != 'iphonesimulator27.2' or not device['archs'] or not re.fullmatch('[0-9a-f]{64}', device['binary_sha256'])
+                      or device['build_log_sha256'] != digest(output_dir / f'lastcar-{case}-sim-build.txt')
+                      or privacy not in ('05-text-menu', '07-privacy-after-scroll') or set(row['frames']) != set(expected_scenes) | {privacy}):
+                  raise SystemExit(f'{case}: missing exact model, touch/save pass, or required native frames.')
+              dimensions = set()
+              for scene, frame in row['frames'].items():
+                  basename = f'{case}-{scene}.png'
+                  if frame['file'] != basename or frame['sha256'] != digest(output_dir / basename):
+                      raise SystemExit(f'{case}/{scene}: missing matching native capture.')
+                  with Image.open(output_dir / basename) as capture:
+                      if capture.format != 'PNG' or list(capture.size) != frame['pixels']:
+                          raise SystemExit(f'{case}/{scene}: PNG or recorded dimensions mismatch.')
+                      dimensions.add(capture.size)
+                      capture.verify()
+              store_pixels = tuple(plan['store_pixels'])
+              if len(dimensions) != 1 or len({f['sha256'] for f in row['frames'].values()}) != len(row['frames']):
+                  raise SystemExit(f'{case}: inconsistent frame sizes or repeated captures.')
+              width, height = dimensions.pop()
+              if (case == 'store' and (width, height) != store_pixels) or (case == 'small' and not (600 < height < width < store_pixels[0] and height < store_pixels[1])):
+                  raise SystemExit(f'{case}: unexpected capture geometry {width}x{height}.')
+
+          receipt = {'by': 'Codex (worker for Command)', 'scope': 'lastcar_sdk27_build_only', 'sdk_requirement_met': True,
+                     'bundle': app['bundle'], 'version': app['version'], 'build': app['build'],
+                     'minimum_os_preserved': minimum, 'sdk': info['DTSDKName'], 'xcode_build': info['DTXcodeBuild'],
+                     'macho_slices': slices, 'ipa_sha256': ipa_sha256, 'native_receipt_sha256': digest(native_path),
+                     'simulator_runtime': runtime, 'simulator_models': {case: sim[case]['model'] for case in ('store', 'small')},
+                     'a26_source_commit': os.environ['A26_SOURCE_COMMIT'], 'a26_overlay_sha256': native['overlay_sha256'],
+                     'a26_manifest_sha256': os.environ['A26_MANIFEST_SHA256'], 'workflow_commit': os.environ['GITHUB_SHA'],
+                     'acceptance': 'P8 signed archive and both native simulator journeys', 'device_memory': 'not_run',
+                     'visual_acceptance': 'pending_review', 'apple_upload': 'not_run'}
+          with (output_dir / f'{slug}-sdk27-receipt.json').open('x', encoding='utf-8') as output:
+              json.dump(receipt, output, indent=2)
+          print('Built IPA has the pinned SDK and native entry, with both simulator journeys tied to exact A26.')
+          PY
       - name: Encrypt signed packages and simulator evidence
-        if: always()
+        id: evidence
+        if: ${{ always() && steps.payload.outcome == 'success' }}
         env:
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
         run: |
           set -euo pipefail
+          test ! -e "$RUNNER_TEMP/encrypted-release"
           if [[ -f "$RUNNER_TEMP/ios_crypto.py" && -x "$RUNNER_TEMP/p8env/bin/python" ]]; then
             "$RUNNER_TEMP/p8env/bin/python" "$RUNNER_TEMP/ios_crypto.py" artifacts "$RUNNER_TEMP/release-output" "$RUNNER_TEMP/encrypted-release"
+            if [[ -f "$RUNNER_TEMP/release-output/lastcar-sdk27-receipt.json" ]]; then
+              for file in lastcar-sdk27-receipt.json lastcar-runner-receipt.json LastCarUpright-1.0.15-15.ipa; do
+                test -s "$RUNNER_TEMP/encrypted-release/$file.aesgcm"
+              done
+              for clear in "$RUNNER_TEMP"/release-output/*; do
+                [[ ! -f "$clear" ]] || test -s "$RUNNER_TEMP/encrypted-release/${clear##*/}.aesgcm"
+              done
+            fi
+            if compgen -G "$RUNNER_TEMP/encrypted-release/*.aesgcm" > /dev/null; then
+              echo "encrypted=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            exit 1
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
+        if: ${{ always() && steps.evidence.outputs.encrypted == 'true' }}
         with:
-          name: p8-${{ matrix.app }}-encrypted
+          name: lastcar-sdk27-canary-encrypted
           path: ${{ runner.temp }}/encrypted-release/*.aesgcm
           retention-days: 7
-          if-no-files-found: ignore
-
+          if-no-files-found: error
