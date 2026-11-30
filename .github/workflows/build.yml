@@ -1,28 +1,34 @@
-name: Signed My Pet Snake build 19 with iPhoneOS SDK 27
+# My Pet Snake 1.18 build 22 for iOS: a signed App Store-method IPA, built and checked only. NO upload to Apple:
+# the build step gets no App Store Connect secret and its script never calls altool. Adapted from the Nov 19 build-20
+# workflow (branch codex/snake-phone-layout20-device-v3-20261119, run 44672326430). Changes: this branch, the 1.18
+# overlay (two AES-GCM segments, SHA-256 pinned below) laid over the same base with the old game folder and iOS icon set
+# removed first, pins 1.18/22, and no upload. Claude helper (Command), Snake 1.18 iOS, Nov 30 2026.
+name: My Pet Snake 1.18 build 22 iOS signed IPA - no upload
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
   release:
-    if: github.ref == 'refs/heads/codex/snake-sdk27-build19-20261119'
+    if: github.ref == 'refs/heads/claude/snake118-ios-20261130'
     runs-on: xcode-27
-    timeout-minutes: 35
+    timeout-minutes: 55
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix:
         include:
           - {app: MyPetSnake, platform: IOS}
     env:
       APP_KEY: ${{ matrix.app }}
       PLATFORM: ${{ matrix.platform }}
+      OVERLAY_SHA256: 1c782111685bd7187f3c4aa1e3841264c053283288e99884a8c83e1452b30ab1
     steps:
       - name: Select stable Xcode 27 and iPhoneOS SDK 27
         shell: bash
         run: |
           set -euo pipefail
           chosen=''
-          for app in /Applications/Xcode_27.2.app /Applications/Xcode_27.1.app; do
+          for app in /Applications/Xcode_27.2.app; do
             developer="$app/Contents/Developer"
             [[ -x "$developer/usr/bin/xcodebuild" ]] || continue
             if ! info="$(DEVELOPER_DIR="$developer" xcodebuild -version)"; then continue; fi
@@ -30,7 +36,7 @@ jobs:
             build="$(printf '%s\n' "$info" | awk '/^Build version / {print $3}')"
             if ! sdk="$(DEVELOPER_DIR="$developer" xcrun --sdk iphoneos --show-sdk-version)"; then continue; fi
             case "$version|$build|$sdk" in
-              '27.2|27B52|27.2'|'27.1|27A9275|27.1') ;;
+              '27.2|27B52|27.2') ;;
               *) continue ;;
             esac
             chosen="$developer"
@@ -54,7 +60,8 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           brew install xcodegen
-          python3 -m venv "$RUNNER_TEMP/cryptoenv"
+          if ! command -v python3.12 >/dev/null; then brew install python@3.12; fi
+          python3.12 -m venv "$RUNNER_TEMP/cryptoenv"
           "$RUNNER_TEMP/cryptoenv/bin/pip" install --quiet cryptography==50.0.1
       - name: Decrypt exact release inputs
         env:
@@ -68,7 +75,7 @@ jobs:
           from zipfile import ZipFile
           from urllib.request import Request,urlopen
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          import hashlib,json,os
+          import hashlib,json,os,shutil
           app=os.environ['APP_KEY']
           repo=os.environ['GITHUB_REPOSITORY']
           sha=os.environ['GITHUB_SHA']
@@ -93,35 +100,44 @@ jobs:
                   assert Path(name).stem==f'{index:03d}'
                   encrypted=download(name)
                   output.write(cipher.decrypt(encrypted[:12],encrypted[12:],f'{app}:{index}'.encode()))
-          encrypted=download('apple-port/store-release/snake-sdk27-build19-overlay.aesgcm')
-          patch=cipher.decrypt(encrypted[:12],encrypted[12:],b'snake-store-sdk27-build19-20261119')
-          for layer in [ZipFile(base),ZipFile(BytesIO(patch))]:
-              with layer:
-                  for name in layer.namelist():assert (root/name).resolve().is_relative_to(root.resolve())
-                  layer.extractall(root)
+          parts=sorted(p for p in files if p.startswith('apple-port/snake118-ios-20261130/') and p.endswith('.aesgcm'))
+          assert parts,'No encrypted 1.18 overlay segments'
+          patch=bytearray()
+          for index,name in enumerate(parts):
+              assert Path(name).stem==f'{index:03d}'
+              encrypted=download(name)
+              patch+=cipher.decrypt(encrypted[:12],encrypted[12:],f'snake118-ios-20261130:{index}'.encode())
+          assert hashlib.sha256(patch).hexdigest()==os.environ['OVERLAY_SHA256'],'1.18 overlay differs from its pin'
+          with ZipFile(base) as layer:
+              for name in layer.namelist():assert (root/name).resolve().is_relative_to(root.resolve())
+              layer.extractall(root)
+          for stale in ['Apps/'+app+'/game','Apps/'+app+'/Apple-iOS.xcassets']:
+              if (root/stale).exists():shutil.rmtree(root/stale)
+          with ZipFile(BytesIO(bytes(patch))) as layer:
+              for name in layer.namelist():assert (root/name).resolve().is_relative_to(root.resolve())
+              layer.extractall(root)
           expected=json.loads((root/'release/expected-game-hashes.json').read_text())[app]
           game=root/'Apps'/app/'game'
           actual={p.relative_to(game).as_posix():hashlib.file_digest(p.open('rb'),'sha256').hexdigest() for p in game.rglob('*') if p.is_file()}
-          assert expected and actual==expected,'Frozen game content did not match approved source'
-          candidate=json.loads((root/'release/snake-sdk27-candidate.json').read_bytes())
+          assert expected and actual==expected,'Game folder is not exactly the reviewed 1.18 game'
+          candidate=json.loads((root/'release/snake118-candidate.json').read_bytes())
           native_manifest={'Apps/'+app+'/game/'+name: value for name,value in actual.items()}
           manifest=hashlib.sha256(json.dumps(native_manifest,sort_keys=True,separators=(',',':')).encode()).hexdigest()
-          assert len(actual)==122 and manifest==candidate['game_manifest_sha256']
+          assert len(actual)==candidate['game_file_count'] and manifest==candidate['game_manifest_sha256']
+          assert hashlib.sha256((root/'project.json').read_bytes()).hexdigest()==candidate['project_sha256']
           settings=json.loads((root/'project.json').read_bytes())['targets']['MyPetSnake-iOS']['settings']['base']
-          assert (settings['PRODUCT_BUNDLE_IDENTIFIER'],settings['MARKETING_VERSION'],settings['CURRENT_PROJECT_VERSION']) == ('com.mypetsnake.game','1.16','19')
-          for name,expected_hash in candidate['unchanged_native_and_ios_icon_files'].items():
+          assert (settings['PRODUCT_BUNDLE_IDENTIFIER'],settings['MARKETING_VERSION'],settings['CURRENT_PROJECT_VERSION']) == ('com.mypetsnake.game','1.18','22')
+          for name,expected_hash in candidate['native_and_ios_icon_files'].items():
               with (root/name).open('rb') as f:
                   assert hashlib.file_digest(f,'sha256').hexdigest()==expected_hash
-          print(app+': build 19, frozen gameplay, native Swift and iOS icons verified.')
+          assert candidate['apple_upload'] is False
+          print(app+': 1.18 build 22, reviewed game files, native Swift and the iOS icon verified.')
           PY
-      - name: Sign validate and upload release candidate
+      - name: Sign export and verify the IPA (no Apple upload)
         env:
           APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
           APPLE_INSTALLER_P12: ${{ secrets.APPLE_INSTALLER_P12 }}
           APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
-          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
-          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
-          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
         run: python3 "$RUNNER_TEMP/apple-source/release/build_release.py"
       - name: Encrypt packages and diagnostics
         if: always()
@@ -138,7 +154,7 @@ jobs:
           dest=root/'encrypted-release'
           dest.mkdir(exist_ok=True)
           cipher=AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
-          for p in (root/'release-output').glob('*'):
+          for p in (root/'release-output').glob('*') if (root/'release-output').is_dir() else []:
               if p.is_file():
                   nonce=os.urandom(12)
                   (dest/(p.name+'.aesgcm')).write_bytes(nonce+cipher.encrypt(nonce,p.read_bytes(),None))
@@ -146,7 +162,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: ${{ matrix.app }}-build19-sdk27-encrypted
+          name: ${{ matrix.app }}-1.18-22-ios-encrypted
           path: ${{ runner.temp }}/encrypted-release/*.aesgcm
           retention-days: 3
           if-no-files-found: ignore
