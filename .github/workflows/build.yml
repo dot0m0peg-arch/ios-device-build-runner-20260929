@@ -16,8 +16,10 @@ jobs:
     timeout-minutes: 75
     env:
       APP_KEY: lastcar
-      A26_SOURCE_COMMIT: b46d6693d7e511f59698e5dcd622679a196c77b8
-      A26_OVERLAY_SHA256: c52d2c4625bebfd5cbc90fdc9971c73b7f4a8af72be938d28500b7124065bdb5
+      # SDK 27 canary try 3 (Claude (Command), Nov 30 2026): the two pins below name the try-3 overlay commit;
+      # it differs from A26 only in UITests/GameUITests.swift (second, longer gas press; velocity series printed).
+      A26_SOURCE_COMMIT: 876787f87b951740faea7625c88f4723550e7f02
+      A26_OVERLAY_SHA256: b02bcce8d124121b36396331df913482581309564979630a25ed4c2ad4c85eab
       A26_MANIFEST_SHA256: 59fc579c1fe7b7b2b81970cd54791bdfbcdbc9fd58f3a23a9e91fbcd4651cf0a
     steps:
       - name: Assert exact SDK 27 toolchain
