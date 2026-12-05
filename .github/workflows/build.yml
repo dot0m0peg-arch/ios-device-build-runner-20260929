@@ -1,77 +1,65 @@
-name: iOS device build
+name: Mirror Break native validation and signed archive
 on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: Private source revision
-        required: true
+        description: Private encrypted build input
+        required: false
         default: main
+permissions:
+  contents: read
 jobs:
-  build:
-    runs-on: macos-15
-    timeout-minutes: 30
+  native:
+    runs-on: xcode-27
+    timeout-minutes: 35
     steps:
-      - name: Checkout private source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          repository: dot0m0peg-arch/SophiasSightWordsApple-device-build
-          ref: ${{ inputs.source_ref }}
-          ssh-key: ${{ secrets.DEPLOY_KEY }}
           persist-credentials: false
-          path: source
-      - name: Build unsigned device app
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd source
-          swift test > "$RUNNER_TEMP/xcodebuild.log" 2>&1
-          xcodebuild \
-            -project SophiasSightWords.xcodeproj \
-            -scheme SophiasSightWords \
-            -configuration Debug \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/derived" \
-            CODE_SIGNING_ALLOWED=NO \
-            build >> "$RUNNER_TEMP/xcodebuild.log" 2>&1
-          mkdir -p "$RUNNER_TEMP/ipa/Payload"
-          cp -R "$RUNNER_TEMP/derived/Build/Products/Debug-iphoneos/SophiasSightWords.app" "$RUNNER_TEMP/ipa/Payload/"
-          cd "$RUNNER_TEMP/ipa"
-          zip -qry "$RUNNER_TEMP/SophiasSightWords-unsigned.ipa" Payload
-      - name: Encrypt output and diagnostics
-        if: always()
-        shell: bash
+      - name: Locate Xcode and unpack the private source
         env:
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
         run: |
           set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/cryptoenv"
-          "$RUNNER_TEMP/cryptoenv/bin/pip" install --quiet cryptography
-          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
-          import os
+          chosen=""
+          for developer in /Applications/Xcode*.app/Contents/Developer; do
+            [[ -x "$developer/usr/bin/xcodebuild" ]] || continue
+            if DEVELOPER_DIR="$developer" xcodebuild -version | head -1 | grep -Eq 'Xcode 27([. ]|$)'; then chosen="$developer"; break; fi
+          done
+          if [[ -n "$chosen" ]]; then echo "DEVELOPER_DIR=$chosen" >> "$GITHUB_ENV"; fi
+          python3 -m venv "$RUNNER_TEMP/crypt"
+          "$RUNNER_TEMP/crypt/bin/pip" -q install cryptography
+          "$RUNNER_TEMP/crypt/bin/python" - <<'PY'
+          import os,zipfile,io
           from pathlib import Path
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          root = Path(os.environ["RUNNER_TEMP"])
-          cipher = AESGCM(bytes.fromhex(os.environ["IPA_KEY_HEX"]))
-          for name in ("SophiasSightWords-unsigned.ipa", "xcodebuild.log"):
-              path = root / name
-              if path.exists():
-                  nonce = os.urandom(12)
-                  (root / (name + ".aesgcm")).write_bytes(nonce + cipher.encrypt(nonce, path.read_bytes(), None))
+          b=Path('mirror-build/private.aes').read_bytes()
+          with zipfile.ZipFile(io.BytesIO(AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX'].strip())).decrypt(b[:12],b[12:],b'mirrorbreak-ios-1'))) as z: z.extractall(Path(os.environ['RUNNER_TEMP'])/'mb-source')
           PY
-      - name: Upload encrypted IPA
+      - name: Build and test iPhone app and share extension on simulator
+        env:
+          MODE: test
+        run: python3 "$RUNNER_TEMP/mb-source/macbuild.py"
+      - name: Protect diagnostic and delivery artifacts
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: encrypted-ipa
-          path: ${{ runner.temp }}/SophiasSightWords-unsigned.ipa.aesgcm
-          if-no-files-found: ignore
-          retention-days: 1
-      - name: Upload encrypted diagnostics
+        env:
+          IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
+        run: |
+          set -euo pipefail
+          if [[ -d "$RUNNER_TEMP/mb-out" ]]; then
+            "$RUNNER_TEMP/crypt/bin/python" - <<'PY'
+          import os,shutil
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ['RUNNER_TEMP']); out=root/'mb-out'
+          archive=Path(shutil.make_archive(str(root/'mb-results'),'zip',out));nonce=os.urandom(12)
+          (root/'mb-results.zip.aes').write_bytes(nonce+AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX'].strip())).encrypt(nonce,archive.read_bytes(),b'mirrorbreak-ios-result'))
+          PY
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: encrypted-build-log
-          path: ${{ runner.temp }}/xcodebuild.log.aesgcm
+          name: mirror-break-native-encrypted
+          path: ${{ runner.temp }}/mb-results.zip.aes
+          retention-days: 5
           if-no-files-found: ignore
-          retention-days: 1
