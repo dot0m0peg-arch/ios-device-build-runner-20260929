@@ -1,105 +1,148 @@
-name: Apple game portfolio builds
+# P8 runner on the existing Apple build repository. Codex (worker for Command).
+# SDK 27 floor (scratch\notes\command\IOS-SDK-FLOOR.md), build only: Claude (Command), Opus 5.5, Dec 9 2026, on the owner's
+# order owner-relay-20261209-055457 (Apple ITMS-90725 on Last Car 1.0.17 build 17, made with Xcode 26.6 and the iOS 26.5 SDK).
+# The toolchain step is Astra's reviewed Last Car SDK 27 canary step (scratch\lastcar-sdk27-canary-command-20261129, green
+# on this repository's xcode-27 runner in try 3, run 46401784510). run_ios.py pins every Xcode call to it and fails closed.
+name: P8 iPhone archives and simulator evidence (SDK 27, build only)
 on:
   workflow_dispatch:
+    inputs:
+      games:
+        type: choice
+        required: false
+        default: 'lastcar,miner'
+        options:
+          - 'lastcar,miner'
+          - lastcar
+          - miner
+        description: Games in the staged overlay
+      owner_word:
+        type: string
+        required: false
+        default: ''
+        description: Refused in this build-only SDK 27 lane (delivery goes from the kept artifact)
 permissions:
   contents: read
 jobs:
-  build:
-    runs-on: macos-26
-    timeout-minutes: 20
+  iphone:
+    runs-on: xcode-27
+    timeout-minutes: 75
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 1
       matrix:
-        include:
-          - {app: MyPetSnake, scheme: MyPetSnake-Mac, save_app: true}
-          - {app: Timbersack, scheme: Timbersack-iOS, save_app: true}
-          - {app: LastCarUpright, scheme: LastCarUpright-Mac, save_app: true}
-          - {app: LastCarUpright, scheme: LastCarUpright-iOS, save_app: false}
-          - {app: Miner3D, scheme: Miner3D-Mac, save_app: true}
-          - {app: Miner3D, scheme: Miner3D-iOS, save_app: false}
-          - {app: QuicksilverPennies, scheme: QuicksilverPennies-Mac, save_app: true}
+        app: ${{ fromJSON(inputs.games == 'lastcar' && '["lastcar"]' || inputs.games == 'miner' && '["miner"]' || '["lastcar","miner"]') }}
     env:
       APP_KEY: ${{ matrix.app }}
-      SCHEME: ${{ matrix.scheme }}
-      SAVE_APP: ${{ matrix.save_app }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-          sparse-checkout: apple-port/${{ matrix.app }}
-      - name: Prepare native build tools
+      - name: Assert exact SDK 27 toolchain
+        shell: bash
+        env:
+          RUN_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          xcodebuild -version
-          brew install xcodegen
-          python3 -m venv "$RUNNER_TEMP/cryptoenv"
-          "$RUNNER_TEMP/cryptoenv/bin/pip" install --quiet cryptography==50.0.1
-      - name: Decrypt verified game payload
+          test "$RUN_REPOSITORY" = dot0m0peg-arch/ios-device-build-runner-20260929
+          python3 - <<'PY'
+          import datetime, json, os, pathlib, re, subprocess
+
+          pin = json.loads('{"developer_dir": "/Applications/Xcode_27.2.app/Contents/Developer", "iphoneos_sdk": "27.2", "iphonesimulator_sdk": "27.2", "minimum_upload_sdk_major": 27, "policy": "Exact stable allowlist; missing or mismatched tools fail without fallback.", "runner_label": "xcode-27", "schema_version": 1, "xcode_build": "27B52", "xcode_version": "27.2"}')
+          developer = pathlib.Path(pin['developer_dir'])
+          if not (developer / 'usr/bin/xcodebuild').is_file():
+              raise SystemExit('Required stable Xcode is absent; no fallback is permitted.')
+          env = dict(os.environ, DEVELOPER_DIR=str(developer))
+          def read(command):
+              return subprocess.run(command, env=env, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+          info = read([str(developer / 'usr/bin/xcodebuild'), '-version'])
+          version = re.search(r'^Xcode (\S+)$', info, re.M)
+          build = re.search(r'^Build version (\S+)$', info, re.M)
+          device = read(['/usr/bin/xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
+          simulator = read(['/usr/bin/xcrun', '--sdk', 'iphonesimulator', '--show-sdk-version'])
+          observed = (version.group(1) if version else None, build.group(1) if build else None, device, simulator)
+          expected = (pin['xcode_version'], pin['xcode_build'], pin['iphoneos_sdk'], pin['iphonesimulator_sdk'])
+          if observed != expected:
+              raise SystemExit(f'SDK allowlist mismatch: observed {observed}, expected {expected}.')
+          if int(device.split('.')[0]) < pin['minimum_upload_sdk_major'] or int(simulator.split('.')[0]) < pin['minimum_upload_sdk_major']:
+              raise SystemExit('SDK below the iOS 27 floor.')
+          for sdk, platform in (('iphoneos', 'iPhoneOS'), ('iphonesimulator', 'iPhoneSimulator')):
+              sdk_path = pathlib.Path(read(['/usr/bin/xcrun', '--sdk', sdk, '--show-sdk-path'])).resolve(strict=True)
+              sdk_root = developer / 'Platforms' / (platform + '.platform') / 'Developer/SDKs'
+              if not sdk_path.is_dir() or not sdk_path.is_relative_to(sdk_root.resolve(strict=True)) or not sdk_path.is_relative_to(developer.resolve(strict=True)):
+                  raise SystemExit(f'{sdk} resolves outside its pinned platform: {sdk_path}.')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              output.write('DEVELOPER_DIR=' + str(developer) + '\n')
+          receipt = dict(by='Codex (worker for Command); Claude (Command) for the 1.0.17 (18) lane', scope='toolchain_selection_only',
+                         observed_at_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                         xcode_version=observed[0], xcode_build=observed[1], iphoneos_sdk=device, iphonesimulator_sdk=simulator,
+                         developer_dir=str(developer), image_version=os.environ.get('ImageVersion'),
+                         workflow_commit=os.environ.get('GITHUB_SHA'), native_acceptance='run_ios.py')
+          output_dir = pathlib.Path(os.environ['RUNNER_TEMP']) / 'release-output'
+          output_dir.mkdir()
+          path = output_dir / 'sdk27-toolchain.json'
+          with path.open('x', encoding='utf-8') as output:
+              json.dump(receipt, output, indent=2)
+          print(f'Selected Xcode {observed[0]} ({observed[1]}), iPhoneOS {device}, iPhoneSimulator {simulator}.')
+          PY
+      - name: Prepare the Xcode runner
+        run: |
+          set -euo pipefail
+          # runner.temp is not allowed in a job-level env (GitHub refused the dispatch, HTTP 422); set it here. Claude (Command), Nov 26 2026.
+          echo "P8_SOURCE=$RUNNER_TEMP/apple-source" >> "$GITHUB_ENV"
+          "$DEVELOPER_DIR/usr/bin/xcodebuild" -version
+          command -v xcodegen || brew install xcodegen
+          python3 -m venv "$RUNNER_TEMP/p8env"
+          "$RUNNER_TEMP/p8env/bin/pip" install --quiet cryptography==50.0.1 Pillow==13.0.0
+      - name: Decrypt and check the exact release inputs
+        id: payload
         env:
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
+          GH_TOKEN: ${{ github.token }}
+          DISPATCH_GAMES: ${{ inputs.games }}
+          DISPATCH_OWNER_WORD: ${{ inputs.owner_word }}
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
-          import os
+          curl --fail --silent --show-error --retry 2 \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/apple-port/ios-p8-20261125/ios_crypto.py?ref=$GITHUB_SHA" \
+            -o "$RUNNER_TEMP/ios_crypto.py.incoming"
+          printf '%s  %s\n' '6e495dc5267e9135d46111492b855c5bdf6e5c88382d46e82e0c41af1cbe6766' \
+            "$RUNNER_TEMP/ios_crypto.py.incoming" | shasum -a 256 -c -
+          mv "$RUNNER_TEMP/ios_crypto.py.incoming" "$RUNNER_TEMP/ios_crypto.py"
+          "$RUNNER_TEMP/p8env/bin/python" "$RUNNER_TEMP/ios_crypto.py" receive "$P8_SOURCE"
+          cmp "$RUNNER_TEMP/ios_crypto.py" "$P8_SOURCE/release/ios_crypto.py"
+          "$RUNNER_TEMP/p8env/bin/python" - <<'PY'
           from pathlib import Path
-          from zipfile import ZipFile
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-          segments = sorted((Path('apple-port') / os.environ['APP_KEY']).glob('*.aesgcm'))
-          if not segments:
-              raise ValueError('No encrypted source segments')
-          root = (Path(os.environ['RUNNER_TEMP']) / 'apple-source').resolve()
-          root.mkdir()
-          cipher = AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
-          archive = root.parent / 'source.zip'
-          with archive.open('wb') as output:
-              for index, path in enumerate(segments):
-                  if path.stem != f'{index:03d}':
-                      raise ValueError('Invalid segment index')
-                  data = path.read_bytes()
-                  context = f"{os.environ['APP_KEY']}:{index}".encode()
-                  output.write(cipher.decrypt(data[:12], data[12:], context))
-          with ZipFile(archive) as package:
-              for name in package.namelist():
-                  if not (root / name).resolve().is_relative_to(root):
-                      raise ValueError('Source entry is outside its directory')
-              package.extractall(root)
+          import json, os, re
+          plan = json.loads((Path(os.environ['P8_SOURCE'])/'release/plan.json').read_bytes())
+          games = os.environ['DISPATCH_GAMES'].split(',')
+          apps = plan['apps']
+          if games != plan['games'] or set(games) != apps.keys() or os.environ['APP_KEY'] not in apps:
+              raise SystemExit('Dispatch games do not match the staged overlay.')
+          # SDK 27 lane: build only (Claude (Command), Dec 9 2026). Apple gets build 18 later from the kept artifact.
+          if plan['upload_to_apple'] is not False or os.environ['DISPATCH_OWNER_WORD'] or plan.get('owner_word'):
+              raise SystemExit('This SDK 27 lane is build-only: no upload and no owner word.')
+          if 'lastcar' in apps and (apps['lastcar']['version'], apps['lastcar']['build'], apps['lastcar'].get('apk_version_code')) != ('1.0.17', '18', '17'):
+              raise SystemExit('This SDK 27 lane builds Last Car 1.0.17 (18) from the 1.0.17 (17) payload only.')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print('upload=false', file=output)
           PY
-      - name: Compile and verify packaged game resources
-        run: |
-          set -euo pipefail
-          root="$RUNNER_TEMP/apple-source"
-          product="$root/build/$SCHEME/products/$APP_KEY.app"
-          bash "$root/build-unsigned.sh" "$SCHEME" > "$RUNNER_TEMP/compile.log" 2>&1
-          if [[ "$SAVE_APP" == true ]]; then
-            ditto -c -k --keepParent "$product" "$RUNNER_TEMP/unsigned-app.zip"
-          fi
-          echo "Xcode compiled $SCHEME and verified the bundled payload."
-      - name: Encrypt build and diagnostics
+      - name: Exercise two iPhones, archive and verify the signed IPA
+        env:
+          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
+          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
+        run: '"$RUNNER_TEMP/p8env/bin/python" "$P8_SOURCE/release/run_ios.py" build'
+      - name: Encrypt signed packages and simulator evidence
         if: always()
         env:
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
         run: |
           set -euo pipefail
-          if [[ ! -x "$RUNNER_TEMP/cryptoenv/bin/python" ]]; then exit 0; fi
-          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
-          import os
-          from pathlib import Path
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-          root = Path(os.environ['RUNNER_TEMP'])
-          cipher = AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
-          for name in ['unsigned-app.zip', 'compile.log']:
-              path = root / name
-              if path.is_file():
-                  nonce = os.urandom(12)
-                  (root / f'{name}.aesgcm').write_bytes(nonce + cipher.encrypt(nonce, path.read_bytes(), None))
-          PY
+          if [[ -f "$RUNNER_TEMP/ios_crypto.py" && -x "$RUNNER_TEMP/p8env/bin/python" ]]; then
+            "$RUNNER_TEMP/p8env/bin/python" "$RUNNER_TEMP/ios_crypto.py" artifacts "$RUNNER_TEMP/release-output" "$RUNNER_TEMP/encrypted-release"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: ${{ matrix.scheme }}-encrypted
-          path: ${{ runner.temp }}/*.aesgcm
-          retention-days: 1
+          name: p8-${{ matrix.app }}-encrypted
+          path: ${{ runner.temp }}/encrypted-release/*.aesgcm
+          retention-days: 7
           if-no-files-found: ignore
