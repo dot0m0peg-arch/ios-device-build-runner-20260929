@@ -10,6 +10,9 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Verify, sign and archive private input
         env:
           GH_TOKEN: ${{ github.token }}
@@ -25,13 +28,8 @@ jobs:
           mkdir -p logs sealed
           python3 -m venv env
           env/bin/pip -q install 'cryptography==50.0.2'
-          gh api "repos/$GITHUB_REPOSITORY/contents/secure-candidates/20261211?ref=$GITHUB_SHA" --jq 'sort_by(.name)|.[].name' > chunks.txt
-          test -s chunks.txt
-          : > payload.aesgcm
-          while IFS= read -r chunk; do
-            [[ "$chunk" =~ ^[0-9]{3}\.aesgcm$ ]]
-            gh api "repos/$GITHUB_REPOSITORY/contents/secure-candidates/20261211/$chunk?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' >> payload.aesgcm
-          done < chunks.txt
+          echo "Reading encrypted source chunks from the exact commit"
+          LC_ALL=C cat "$GITHUB_WORKSPACE"/secure-candidates/20261211/[0-9][0-9][0-9].aesgcm > payload.aesgcm
           env/bin/python - <<'PY'
           import io,json,os,pathlib,zipfile,hashlib
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
