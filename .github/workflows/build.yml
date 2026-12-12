@@ -1,105 +1,133 @@
-name: Apple game portfolio builds
+name: Encrypted iOS archive
 on:
   workflow_dispatch:
+    inputs:
+      expected_commit:
+        description: Exact approved source SHA
+        type: string
+        required: true
 permissions:
   contents: read
+concurrency:
+  group: p8-751e295efb1a0fae4442452c
+  cancel-in-progress: false
 jobs:
-  build:
-    runs-on: macos-26
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        include:
-          - {app: MyPetSnake, scheme: MyPetSnake-Mac, save_app: true}
-          - {app: Timbersack, scheme: Timbersack-iOS, save_app: true}
-          - {app: LastCarUpright, scheme: LastCarUpright-Mac, save_app: true}
-          - {app: LastCarUpright, scheme: LastCarUpright-iOS, save_app: false}
-          - {app: Miner3D, scheme: Miner3D-Mac, save_app: true}
-          - {app: Miner3D, scheme: Miner3D-iOS, save_app: false}
-          - {app: QuicksilverPennies, scheme: QuicksilverPennies-Mac, save_app: true}
+  archive:
+    if: >-
+      github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' &&
+      github.repository_id == '1396454694' && github.event.repository.private == false &&
+      github.actor_id == '228140471' && github.ref == 'refs/heads/archive/p8-751e295efb1a0fae4442452c' &&
+      github.sha == inputs.expected_commit && github.run_attempt == '1'
+    runs-on: xcode-27
+    timeout-minutes: 75
     env:
-      APP_KEY: ${{ matrix.app }}
-      SCHEME: ${{ matrix.scheme }}
-      SAVE_APP: ${{ matrix.save_app }}
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      PAYLOAD_HASH: '70a6c94a39bd3ca5daa23fe0f2899d18be1021a1d3e9cd5dc22d81134d049e99'
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-          sparse-checkout: apple-port/${{ matrix.app }}
-      - name: Prepare native build tools
+      - name: Verify runner and exact SDK
         run: |
           set -euo pipefail
-          xcodebuild -version
-          brew install xcodegen
-          python3 -m venv "$RUNNER_TEMP/cryptoenv"
-          "$RUNNER_TEMP/cryptoenv/bin/pip" install --quiet cryptography==50.0.1
-      - name: Decrypt verified game payload
+          umask 077
+          cd "$RUNNER_TEMP"
+          mkdir proof
+          exec >proof/runner.log 2>&1
+          python3 - <<'PY'
+          import subprocess as s, pathlib, os
+          root=pathlib.Path(os.environ['DEVELOPER_DIR']).resolve(strict=True)
+          def read(*args): return s.check_output(args, text=True).strip()
+          if read(root/'usr/bin/xcodebuild','-version') != 'Xcode 27.2\nBuild version 27B52': raise SystemExit('Wrong Xcode')
+          for sdk,platform in [('iphoneos','iPhoneOS'),('iphonesimulator','iPhoneSimulator')]:
+              if read('xcrun','--sdk',sdk,'--show-sdk-version') != '27.2': raise SystemExit('Wrong SDK')
+              path=pathlib.Path(read('xcrun','--sdk',sdk,'--show-sdk-path')).resolve(strict=True)
+              if not path.is_relative_to(root/'Platforms'/(platform+'.platform')/'Developer/SDKs'): raise SystemExit('Unexpected SDK path')
+          PY
+          python3 -m venv p8env
+          p8env/bin/python -m pip install --quiet cryptography==50.0.1
+      - name: Authenticate the encrypted input
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP"
+          exec >proof/transport.log 2>&1
+          p8env/bin/python - <<'PY'
+          import io, os, zipfile, hashlib, pathlib, urllib.request as h
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          aes=AESGCM(bytes.fromhex(os.environ.pop('IPA_KEY_HEX').strip()))
+          headers={'Accept':'application/vnd.github.raw+json','Authorization':'Bearer '+os.environ.pop('GH_TOKEN')}
+          base='https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/contents/apple-port/p8-751e295efb1a0fae4442452c/'
+          data=io.BytesIO()
+          for i,digest in enumerate(["4304498f0ce7e6010174f617447e5afeabce1b3202de2db0b9e80f2714ca208b"]):
+              req=h.Request(base+f'{i:03d}.aesgcm?ref='+os.environ['GITHUB_SHA'],headers=headers)
+              with h.urlopen(req,timeout=120) as response:
+                  raw=response.read()
+              if hashlib.sha256(raw).hexdigest()!=digest: raise SystemExit('Part digest mismatch')
+              data.write(aes.decrypt(raw[:12],raw[12:],f'p8-751e295efb1a0fae4442452c:{i}'.encode()))
+          if hashlib.sha256(data.getbuffer()).hexdigest()!=os.environ['PAYLOAD_HASH']: raise SystemExit('Archive mismatch')
+          dest=pathlib.Path('input').resolve()
+          with zipfile.ZipFile(data) as z:
+              seen=set()
+              for member in z.namelist():
+                  p=(dest/member).resolve()
+                  if not p.is_relative_to(dest) or p in seen: raise SystemExit('Bad ZIP')
+                  seen.add(p)
+              z.extractall(dest)
+          PY
+      - name: Test installed apps on two simulators
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/input"
+          exec >../proof/simulator.log 2>&1
+          bash ios/ci/stage-www.sh
+          bash ios/ci/check.sh
+      - name: Verify signed archive
+        env:
+          APPLE_DISTRIBUTION_P12_BASE64: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
+          APPLE_DISTRIBUTION_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/input"
+          exec >../proof/archive.log 2>&1
+          echo 'f7aecdc9ed6c127746eab791fc44c377e34d5feabc879760dbbb759526449f93  ios/ci/manual.sh' | shasum -a 256 -c -
+          bash ios/ci/manual.sh
+      - name: Verify evidence
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/input"
+          exec >../proof/verify.log 2>&1
+          python3 release/collect.py
+      - name: Seal evidence
+        if: success() || failure()
         env:
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
-          import os
-          from pathlib import Path
-          from zipfile import ZipFile
+          umask 077
+          cd "$RUNNER_TEMP"
+          exec >/dev/null 2>&1
+          p8env/bin/python - <<'PY'
+          import io, os, pathlib, zipfile
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-          segments = sorted((Path('apple-port') / os.environ['APP_KEY']).glob('*.aesgcm'))
-          if not segments:
-              raise ValueError('No encrypted source segments')
-          root = (Path(os.environ['RUNNER_TEMP']) / 'apple-source').resolve()
-          root.mkdir()
-          cipher = AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
-          archive = root.parent / 'source.zip'
-          with archive.open('wb') as output:
-              for index, path in enumerate(segments):
-                  if path.stem != f'{index:03d}':
-                      raise ValueError('Invalid segment index')
-                  data = path.read_bytes()
-                  context = f"{os.environ['APP_KEY']}:{index}".encode()
-                  output.write(cipher.decrypt(data[:12], data[12:], context))
-          with ZipFile(archive) as package:
-              for name in package.namelist():
-                  if not (root / name).resolve().is_relative_to(root):
-                      raise ValueError('Source entry is outside its directory')
-              package.extractall(root)
+          aes=AESGCM(bytes.fromhex(os.environ.pop('IPA_KEY_HEX').strip()))
+          buf=io.BytesIO()
+          root=pathlib.Path('proof').resolve()
+          with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
+              for p in sorted(root.iterdir()):
+                  if p.is_file() and not p.is_symlink() and p.resolve().parent==root and p.suffix in ('.ipa','.log','.json','.zip'):
+                      z.write(p,p.name)
+          nonce=os.urandom(12)
+          pathlib.Path('evidence.aesgcm').write_bytes(nonce+aes.encrypt(nonce,buf.getvalue(),b'p8-output-v1'))
           PY
-      - name: Compile and verify packaged game resources
-        run: |
-          set -euo pipefail
-          root="$RUNNER_TEMP/apple-source"
-          product="$root/build/$SCHEME/products/$APP_KEY.app"
-          bash "$root/build-unsigned.sh" "$SCHEME" > "$RUNNER_TEMP/compile.log" 2>&1
-          if [[ "$SAVE_APP" == true ]]; then
-            ditto -c -k --keepParent "$product" "$RUNNER_TEMP/unsigned-app.zip"
-          fi
-          echo "Xcode compiled $SCHEME and verified the bundled payload."
-      - name: Encrypt build and diagnostics
-        if: always()
-        env:
-          IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
-        run: |
-          set -euo pipefail
-          if [[ ! -x "$RUNNER_TEMP/cryptoenv/bin/python" ]]; then exit 0; fi
-          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
-          import os
-          from pathlib import Path
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-          root = Path(os.environ['RUNNER_TEMP'])
-          cipher = AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
-          for name in ['unsigned-app.zip', 'compile.log']:
-              path = root / name
-              if path.is_file():
-                  nonce = os.urandom(12)
-                  (root / f'{name}.aesgcm').write_bytes(nonce + cipher.encrypt(nonce, path.read_bytes(), None))
-          PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
         with:
-          name: ${{ matrix.scheme }}-encrypted
-          path: ${{ runner.temp }}/*.aesgcm
-          retention-days: 1
-          if-no-files-found: ignore
+          name: p8-encrypted
+          path: ${{ runner.temp }}/evidence.aesgcm
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
