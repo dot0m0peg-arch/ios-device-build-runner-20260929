@@ -1,77 +1,134 @@
-name: iOS device build
+name: Private iOS archive
 on:
   workflow_dispatch:
-    inputs:
-      source_ref:
-        description: Private source revision
-        required: true
-        default: main
+permissions:
+  contents: read
 jobs:
-  build:
-    runs-on: macos-15
-    timeout-minutes: 30
+  archive:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
-      - name: Checkout private source
-        uses: actions/checkout@v4
-        with:
-          repository: dot0m0peg-arch/SophiasSightWordsApple-device-build
-          ref: ${{ inputs.source_ref }}
-          ssh-key: ${{ secrets.DEPLOY_KEY }}
-          persist-credentials: false
-          path: source
-      - name: Build unsigned device app
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd source
-          swift test > "$RUNNER_TEMP/xcodebuild.log" 2>&1
-          xcodebuild \
-            -project SophiasSightWords.xcodeproj \
-            -scheme SophiasSightWords \
-            -configuration Debug \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/derived" \
-            CODE_SIGNING_ALLOWED=NO \
-            build >> "$RUNNER_TEMP/xcodebuild.log" 2>&1
-          mkdir -p "$RUNNER_TEMP/ipa/Payload"
-          cp -R "$RUNNER_TEMP/derived/Build/Products/Debug-iphoneos/SophiasSightWords.app" "$RUNNER_TEMP/ipa/Payload/"
-          cd "$RUNNER_TEMP/ipa"
-          zip -qry "$RUNNER_TEMP/SophiasSightWords-unsigned.ipa" Payload
-      - name: Encrypt output and diagnostics
-        if: always()
-        shell: bash
+      - name: Verify, sign and archive private input
         env:
+          GH_TOKEN: ${{ github.token }}
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
+          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
+          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
+        shell: bash
         run: |
           set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/cryptoenv"
-          "$RUNNER_TEMP/cryptoenv/bin/pip" install --quiet cryptography
-          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
-          import os
-          from pathlib import Path
+          test "$GITHUB_REPOSITORY" = dot0m0peg-arch/ios-device-build-runner-20260929
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.2
+          cd "$RUNNER_TEMP"
+          mkdir -p logs sealed
+          python3 -m venv env
+          env/bin/pip -q install 'cryptography==50.0.2'
+          gh api "repos/$GITHUB_REPOSITORY/contents/secure-candidates/20261211?ref=$GITHUB_SHA" --jq 'sort_by(.name)|.[].name' > chunks.txt
+          test -s chunks.txt
+          : > payload.aesgcm
+          while IFS= read -r chunk; do
+            [[ "$chunk" =~ ^[0-9]{3}\.aesgcm$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/contents/secure-candidates/20261211/$chunk?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' >> payload.aesgcm
+          done < chunks.txt
+          env/bin/python - <<'PY'
+          import io,json,os,pathlib,zipfile,hashlib
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          root = Path(os.environ["RUNNER_TEMP"])
-          cipher = AESGCM(bytes.fromhex(os.environ["IPA_KEY_HEX"]))
-          for name in ("SophiasSightWords-unsigned.ipa", "xcodebuild.log"):
-              path = root / name
-              if path.exists():
-                  nonce = os.urandom(12)
-                  (root / (name + ".aesgcm")).write_bytes(nonce + cipher.encrypt(nonce, path.read_bytes(), None))
+          b=pathlib.Path('payload.aesgcm').read_bytes()
+          c=AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX'].strip())).decrypt(b[:12],b[12:],b'dot-ios-private-20261211-v1')
+          with zipfile.ZipFile(io.BytesIO(c)) as package:
+              assert set(package.namelist())=={'source.zip','profile.mobileprovision','identity.json'}
+              cfg=json.loads(package.read('identity.json'))
+              for name,key in [('source.zip','sourceHash'),('profile.mobileprovision','profileHash')]:
+                  data=package.read(name)
+                  assert hashlib.sha256(data).hexdigest()==cfg[key]
+                  pathlib.Path(name).write_bytes(data)
+              pathlib.Path('identity.json').write_text(json.dumps(cfg))
+          with zipfile.ZipFile('source.zip') as source:
+              for item in source.infolist():
+                  p=pathlib.PurePosixPath(item.filename)
+                  assert not p.is_absolute() and '..' not in p.parts and p.parts[0]=='ios'
+              source.extractall('src')
           PY
-      - name: Upload encrypted IPA
+          security cms -D -i profile.mobileprovision > profile.plist
+          env/bin/python - <<'PY'
+          import json,pathlib,plistlib
+          p=plistlib.loads(pathlib.Path('profile.plist').read_bytes())
+          c=json.loads(pathlib.Path('identity.json').read_bytes())
+          team=p['TeamIdentifier'][0]
+          assert p['Entitlements']['application-identifier']==team+'.'+c['bundle']
+          assert not p['Entitlements'].get('get-task-allow',False) and not p.get('ProvisionedDevices')
+          assert p['UUID']==c['profileUUID']
+          f=pathlib.Path('src/ios/Framebook.xcodeproj/project.pbxproj')
+          s=f.read_text()
+          assert s.count('PRODUCT_BUNDLE_IDENTIFIER = invalid.framebook.privatebuild;')==2
+          f.write_text(s.replace('PRODUCT_BUNDLE_IDENTIFIER = invalid.framebook.privatebuild;','PRODUCT_BUNDLE_IDENTIFIER = '+c['bundle']+';'))
+          pathlib.Path('export.plist').write_bytes(plistlib.dumps({'method':'app-store-connect','signingStyle':'manual','teamID':team,'signingCertificate':'Apple Distribution','provisioningProfiles':{c['bundle']:p['Name']},'manageAppVersionAndBuildNumber':False,'destination':'export'}))
+          pathlib.Path('team.txt').write_text(team)
+          pathlib.Path('uuid.txt').write_text(p['UUID'])
+          pathlib.Path('profile-name.txt').write_text(p['Name'])
+          PY
+          TEAM="$(cat team.txt)"; UUID="$(cat uuid.txt)"; PROFILE="$(cat profile-name.txt)"
+          P1="$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+          P2="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/$UUID.mobileprovision"
+          KEYCHAIN="$RUNNER_TEMP/private-build.keychain-db"; PW="$(openssl rand -hex 24)"
+          trap 'rm -f "$RUNNER_TEMP/cert.p12" "$P1" "$P2"; security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true' EXIT
+          mkdir -p "$(dirname "$P1")" "$(dirname "$P2")"
+          cp profile.mobileprovision "$P1"; cp profile.mobileprovision "$P2"
+          printf '%s' "$APPLE_DISTRIBUTION_P12" | base64 --decode > cert.p12
+          security create-keychain -p "$PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$PW" "$KEYCHAIN"
+          security import cert.p12 -k "$KEYCHAIN" -P "$APPLE_SIGNING_P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security >/dev/null
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$PW" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN"
+          security find-identity -v -p codesigning "$KEYCHAIN" | grep -q 'Apple Distribution'
+          set +e
+          xcodebuild archive -project src/ios/Framebook.xcodeproj -scheme Framebook -destination 'generic/platform=iOS' -archivePath private.xcarchive -configuration Release CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$TEAM" CODE_SIGN_IDENTITY='Apple Distribution' PROVISIONING_PROFILE_SPECIFIER="$PROFILE" >logs/archive.log 2>&1
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            xcodebuild -exportArchive -archivePath private.xcarchive -exportOptionsPlist export.plist -exportPath ipa >logs/export.log 2>&1
+            status=$?
+          fi
+          set -e
+          export ARCHIVE_STATUS="$status"
+          env/bin/python - <<'PY'
+          import hashlib,json,os,pathlib,plistlib,subprocess,zipfile
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          c=json.loads(pathlib.Path('identity.json').read_bytes())
+          aes=AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX'].strip()))
+          def seal(src,dst):
+              nonce=os.urandom(12);dst.write_bytes(nonce+aes.encrypt(nonce,src.read_bytes(),None))
+          for f in pathlib.Path('logs').glob('*.log'): seal(f,pathlib.Path('sealed')/(f.name+'.aesgcm'))
+          status=int(os.environ['ARCHIVE_STATUS'])
+          evidence={'status':'failed','exit':status,'appleUpload':False}
+          if status==0:
+              ipas=list(pathlib.Path('ipa').glob('*.ipa'))
+              assert len(ipas)==1
+              ipa=ipas[0]
+              with zipfile.ZipFile(ipa) as pack:
+                  files=[p for p in pack.namelist() if p.startswith('Payload/') and p.endswith('.app/Info.plist') and p.count('/')==2]
+                  assert len(files)==1
+                  f=files[0]
+                  p=plistlib.loads(pack.read(f))
+                  assert p['CFBundleIdentifier']==c['bundle'] and p['CFBundleShortVersionString']==c['version'] and p['CFBundleVersion']==c['build']
+                  assert p.get('DTSDKName','').lower()=='iphoneos27.2'
+                  assert f.replace('/Info.plist','/embedded.mobileprovision') in pack.namelist()
+                  assert f.replace('/Info.plist','/_CodeSignature/CodeResources') in pack.namelist()
+              apps=list(pathlib.Path('private.xcarchive/Products/Applications').glob('*.app'))
+              assert len(apps)==1
+              subprocess.run(['codesign','--verify','--deep','--strict',str(apps[0])],check=True,capture_output=True)
+              seal(ipa,pathlib.Path('sealed/private-candidate.ipa.aesgcm'))
+              evidence={'status':'signed','sourceSha256':c['sourceHash'],'profileSha256':c['profileHash'],'ipaSha256':hashlib.sha256(ipa.read_bytes()).hexdigest(),'appleUpload':False}
+              print('SIGNED_IPA_VERIFIED; no Apple upload')
+          pathlib.Path('sealed/receipt.json').write_text(json.dumps(evidence))
+          PY
+          exit "$status"
+      - name: Retain encrypted candidate and evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: encrypted-ipa
-          path: ${{ runner.temp }}/SophiasSightWords-unsigned.ipa.aesgcm
-          if-no-files-found: ignore
-          retention-days: 1
-      - name: Upload encrypted diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: encrypted-build-log
-          path: ${{ runner.temp }}/xcodebuild.log.aesgcm
-          if-no-files-found: ignore
-          retention-days: 1
+          name: sealed-ios-archive
+          path: ${{ runner.temp }}/sealed/*
+          retention-days: 5
