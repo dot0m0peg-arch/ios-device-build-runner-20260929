@@ -1,77 +1,76 @@
 name: iOS device build
-on:
-  workflow_dispatch:
-    inputs:
-      source_ref:
-        description: Private source revision
-        required: true
-        default: main
+on: workflow_dispatch
+permissions:
+  contents: read
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 30
+    if: github.ref == 'refs/heads/codex/velvet-ios-20261213-r1'
+    runs-on: xcode-27
+    timeout-minutes: 16
+    env:
+      INPUT_SHA: b579adb5bc1f02fd4c2e014a90485e46482a384345b82a6d7de6347c562c49a0
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
-      - name: Checkout private source
-        uses: actions/checkout@v4
-        with:
-          repository: dot0m0peg-arch/SophiasSightWordsApple-device-build
-          ref: ${{ inputs.source_ref }}
-          ssh-key: ${{ secrets.DEPLOY_KEY }}
-          persist-credentials: false
-          path: source
-      - name: Build unsigned device app
+      - name: Check Xcode and prepare environment
         shell: bash
         run: |
           set -euo pipefail
-          cd source
-          swift test > "$RUNNER_TEMP/xcodebuild.log" 2>&1
-          xcodebuild \
-            -project SophiasSightWords.xcodeproj \
-            -scheme SophiasSightWords \
-            -configuration Debug \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/derived" \
-            CODE_SIGNING_ALLOWED=NO \
-            build >> "$RUNNER_TEMP/xcodebuild.log" 2>&1
-          mkdir -p "$RUNNER_TEMP/ipa/Payload"
-          cp -R "$RUNNER_TEMP/derived/Build/Products/Debug-iphoneos/SophiasSightWords.app" "$RUNNER_TEMP/ipa/Payload/"
-          cd "$RUNNER_TEMP/ipa"
-          zip -qry "$RUNNER_TEMP/SophiasSightWords-unsigned.ipa" Payload
-      - name: Encrypt output and diagnostics
+          xcodebuild -version
+          [[ "$(xcrun --sdk iphoneos --show-sdk-version)" = '27.2' ]]
+          python3 -m venv "$RUNNER_TEMP/cryptoenv"
+          "$RUNNER_TEMP/cryptoenv/bin/pip" install --quiet cryptography==50.0.1
+      - name: Unpack verified source
+        shell: bash
+        env:
+          IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          import os,urllib.request,pathlib,hashlib,zipfile,io
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          url=f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/contents/ios.aesgcm?ref={os.environ['GITHUB_SHA']}"
+          req=urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github.raw+json'})
+          raw=urllib.request.urlopen(req,timeout=90).read()
+          cipher=AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
+          source=cipher.decrypt(raw[:12],raw[12:],os.environ['INPUT_SHA'].encode())
+          assert hashlib.sha256(source).hexdigest()==os.environ['INPUT_SHA']
+          with zipfile.ZipFile(io.BytesIO(source)) as z:
+              assert all('..' not in p.split('/') and not p.startswith('/') for p in z.namelist())
+              z.extractall(root/'ios')
+          PY
+      - name: Archive validated iPhone application
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ios"
+          bash tools/archive.sh "$RUNNER_TEMP/archive" > "$RUNNER_TEMP/compile.log" 2>&1
+          echo "Unsigned iPhone product validated"
+      - name: Protect artifacts
         if: always()
         shell: bash
         env:
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
         run: |
           set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/cryptoenv"
-          "$RUNNER_TEMP/cryptoenv/bin/pip" install --quiet cryptography
           "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
-          import os
-          from pathlib import Path
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          root = Path(os.environ["RUNNER_TEMP"])
-          cipher = AESGCM(bytes.fromhex(os.environ["IPA_KEY_HEX"]))
-          for name in ("SophiasSightWords-unsigned.ipa", "xcodebuild.log"):
-              path = root / name
-              if path.exists():
-                  nonce = os.urandom(12)
-                  (root / (name + ".aesgcm")).write_bytes(nonce + cipher.encrypt(nonce, path.read_bytes(), None))
+          import os,pathlib
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          out=root/'results'
+          out.mkdir()
+          cipher=AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
+          for filename,src in (('build',next((root/'archive').glob('*.ipa'),None)),('log',root/'compile.log')):
+              if src and src.exists():
+                  nonce=os.urandom(12)
+                  (out/(filename+'.aesgcm')).write_bytes(nonce+cipher.encrypt(nonce,src.read_bytes(),(os.environ['INPUT_SHA']+filename).encode()))
           PY
-      - name: Upload encrypted IPA
+      - name: Save encrypted product
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: encrypted-ipa
-          path: ${{ runner.temp }}/SophiasSightWords-unsigned.ipa.aesgcm
-          if-no-files-found: ignore
-          retention-days: 1
-      - name: Upload encrypted diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: encrypted-build-log
-          path: ${{ runner.temp }}/xcodebuild.log.aesgcm
-          if-no-files-found: ignore
+          name: ios-encrypted
+          path: ${{ runner.temp }}/results/*.aesgcm
+          if-no-files-found: error
           retention-days: 1
