@@ -1,10 +1,10 @@
-name: My Pet Snake 1.18 build 23 iOS App Store release
+name: My Pet Snake 1.18 build 23 iPhone device test only
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
   release:
-    if: github.ref == 'refs/heads/codex/snake118-store23-20261212'
+    if: github.ref == 'refs/heads/codex/snake118-phone23-20261212'
     runs-on: xcode-27
     timeout-minutes: 55
     strategy:
@@ -128,6 +128,21 @@ jobs:
           assert candidate['apple_upload'] is True and candidate['public_review_ready'] and candidate['distribution_scope']=='app-store'
           print(app+': 1.18 build 23, reviewed game files, native Swift and the iOS icon verified.')
           PY
+      - name: Prepare matching physical phone test package
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib,os
+          p=Path(os.environ["RUNNER_TEMP"])/'apple-source/release/build_release.py'
+          assert hashlib.sha256(p.read_bytes()).hexdigest()=='87d03b06532640471b4a2856102291d91726ebc3d89ba272000ef902f44a6196'
+          code=p.read_text()
+          # This separate workflow produces a local phone test candidate only.
+          # Simulators and Apple validation belong to the unchanged Store workflow.
+          a=code.index("    derived=root/'SnakeSim'")
+          end=code.index("    archive=root/",a)
+          p.write_text(code[:a]+"    receipt['device_only']=True\n"+code[end:])
+          PY
       - name: Sign export and verify the IPA (no Apple upload)
         env:
           APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
@@ -135,45 +150,6 @@ jobs:
           APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
         run: |
           "$RUNNER_TEMP/cryptoenv/bin/python" "$RUNNER_TEMP/apple-source/release/build_release.py" 
-      - name: Validate and upload verified My Pet Snake 1.18 build 23
-        env:
-          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
-          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
-          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os,json,hashlib,subprocess,tempfile
-          from pathlib import Path
-          base=Path(os.environ['RUNNER_TEMP'])
-          out=base/'release-output'
-          rp=out/'receipt.json'
-          receipt=json.loads(rp.read_bytes())
-          package=out/'MyPetSnake.ipa'
-          assert (receipt['bundle'],receipt['version'],receipt['build'])==('com.mypetsnake.game','1.18','23')
-          assert receipt['archive_verified'] and receipt['sdk_requirement_met'] and receipt['public_review_ready']
-          assert receipt['large']['jpeg'] and receipt['small']['jpeg'] and receipt['game_manifest_sha256']=='8200723a4a5a01c227735f738b861ba0ccb86c248f5cae11cf0d3d61f5f8ee06'
-          assert receipt['package_sha256']==hashlib.sha256(package.read_bytes()).hexdigest()
-          with tempfile.TemporaryDirectory(dir=base) as d:
-              kid=os.environ['APPLE_STORE_CONNECT_KEY_ID']
-              keys=Path(d)/'private_keys'
-              keys.mkdir(mode=0o700)
-              key=keys/('AuthKey_'+kid+'.p8')
-              key.write_text(os.environ.pop('APPLE_STORE_CONNECT_PRIVATE_KEY'))
-              key.chmod(0o600)
-              os.environ['API_PRIVATE_KEYS_DIR']=str(keys)
-              cmd=['xcrun','altool','-f',str(package),'--type','ios','--apiKey',kid,'--apiIssuer',os.environ['APPLE_STORE_CONNECT_ISSUER_ID'],'--output-format','json']
-              for action,field in [('--validate-app','validated'),('--upload-app','uploaded')]:
-                  if action=='--upload-app':
-                      receipt['apple_upload_attempted']=True
-                      rp.write_text(json.dumps(receipt))
-                  with (out/'build.log').open('a') as log:
-                      res=subprocess.run(cmd+[action],cwd=d,stdout=log,stderr=log,timeout=900)
-                  if res.returncode: raise RuntimeError(action+' failed, see encrypted diagnostics')
-                  receipt[field]=True
-                  rp.write_text(json.dumps(receipt))
-                  print('My Pet Snake 1.18 (23) '+field,flush=True)
-          PY
       - name: Encrypt packages and diagnostics
         if: always()
         env:
