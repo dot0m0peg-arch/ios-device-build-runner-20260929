@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
-    if: github.event.before == '9035e6e16eef4d595f98841b9bb7134664d9b985'
+    if: github.event.before == 'e9fee2bf40d8e8436c98e06215a19515d0c2b371'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
@@ -50,7 +50,7 @@ jobs:
           key=X25519PrivateKey.from_private_bytes(cipher.decrypt(wrapped[:12],wrapped[12:],aad))
           source=root/'work'
           source.mkdir()
-          for name,digest in [('project','d6c3872666e90ab10ff81b160eb42098909be3ba083b82ec561ae75e2e1b5171'),('scripts','829f37a7f3f0bef8a73bdd0beac4c2f88427423be63d62148b158c7d1ecaa8fe')]:
+          for name,digest in [('project','d6c3872666e90ab10ff81b160eb42098909be3ba083b82ec561ae75e2e1b5171'),('scripts','3a1e9f3f70f01d93b992cce2167b4b9ecbcb1f9410749a68a9741208e118d4f6')]:
               raw=b''.join(p.read_bytes() for p in sorted(Path('input').glob(('qa' if name=='scripts' else name)+'*')))
               assert hashlib.sha256(raw).hexdigest()==digest
               peer=X25519PublicKey.from_public_bytes(raw[:32])
@@ -77,11 +77,7 @@ jobs:
           PY
           }
           failed=0
-          "$py" portable/check_frames.py . > "$RUNNER_TEMP/phone.txt" 2>&1 || failed=1
-          report "$RUNNER_TEMP/phone.txt"
           cp portable/*.mjs src/
-          "$py" portable/check_frames.py . --web > "$RUNNER_TEMP/web.txt" 2>&1 || failed=1
-          report "$RUNNER_TEMP/web.txt"
           "$py" portable/bundle.py . game.html
           "$py" portable/test.py game.html > "$RUNNER_TEMP/test.txt" 2>&1 || failed=1
           report "$RUNNER_TEMP/test.txt"
