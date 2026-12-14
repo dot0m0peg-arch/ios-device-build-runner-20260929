@@ -1,4 +1,4 @@
-name: Encrypted iOS build
+name: Offline rendering checks
 on:
   push:
     branches: ["codex/ios-20261214-18-eb54"]
@@ -6,13 +6,13 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: ios-eb54-18
+  group: desktop-eb54-18
   cancel-in-progress: false
 jobs:
   build:
-    if: github.event.before == '59a0fcb5ffa9902510699d44ba08ee6209a658b2'
-    runs-on: xcode-27
-    timeout-minutes: 55
+    if: github.event.before == 'a713eddb132066f186d79fc22b5c8e1dc4b643a6'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
@@ -50,8 +50,8 @@ jobs:
           key=X25519PrivateKey.from_private_bytes(cipher.decrypt(wrapped[:12],wrapped[12:],aad))
           source=root/'work'
           source.mkdir()
-          for name,digest in [('project','d6c3872666e90ab10ff81b160eb42098909be3ba083b82ec561ae75e2e1b5171'),('scripts','25eab9c58f82e230e47aa01badfcdfd0dde5f5a190df3c3154d5ec8e117bb4ad')]:
-              raw=b''.join(p.read_bytes() for p in sorted(Path('input').glob(name+'*')))
+          for name,digest in [('project','d6c3872666e90ab10ff81b160eb42098909be3ba083b82ec561ae75e2e1b5171'),('scripts','5e1a69d25c7592fd43d18f59f18938d514f641b0d2ef00a58a11a075e01eb45a')]:
+              raw=b''.join(p.read_bytes() for p in sorted(Path('input').glob(('qa' if name=='scripts' else name)+'*')))
               assert hashlib.sha256(raw).hexdigest()==digest
               peer=X25519PublicKey.from_public_bytes(raw[:32])
               nonce=raw[32:44]
@@ -62,50 +62,27 @@ jobs:
                   assert all(not p.startswith('/') and '..' not in p.split('/') and not (source/p).exists() for p in z.namelist())
                   z.extractall(source)
           PY
-      - name: Verify simulator and release inputs
+      - name: Test frame output and offline game resources
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/work"
-          bash ios/ci/pick-xcode.sh > "$RUNNER_TEMP/sdk.log" 2>&1
-          bash ios/ci/stage-www.sh --variant combined > "$RUNNER_TEMP/stage.log" 2>&1
-          node tests/check_frames.mjs . > "$RUNNER_TEMP/frame.log" 2>&1
-          printf '{"type":"module"}\n' > package.json
-          node tests/phone-frame.mjs > "$RUNNER_TEMP/phone.log" 2>&1
-          echo 'Verified offline assets, frame ordering and touch layout'
-      - name: Check distribution profile
-        env:
-          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
-          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
-          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
-          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
-          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
-        run: |
-          cd "$RUNNER_TEMP/work"
-          "$RUNNER_TEMP/venv/bin/python" profile.py --check-only
-      - name: Run the two iPhone simulators
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/work"
-          if ! bash ios/ci/check.sh > "$RUNNER_TEMP/sim.log" 2>&1; then
-            grep -Eo 'XCTAssert[A-Za-z]+ failed|TEST FAILED|BUILD FAILED|Testing failed|Timeout|Timed out|RuntimeError|error: [A-Za-z ]{1,42}' "$RUNNER_TEMP/sim.log" | tail -10 || true
-            exit 1
-          fi
-          echo 'Both iPhone simulator checks passed'
-      - name: Sign, verify and upload this build
-        env:
-          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
-          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
-          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
-          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
-          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
-        run: |
-          cd "$RUNNER_TEMP/work"
-          "$RUNNER_TEMP/venv/bin/python" profile.py
-      - name: Verify processing and submit the tested update
-        env:
-          ASC_KEY_P8: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
-          ASC_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
-        run: |
-          cd "$RUNNER_TEMP/work"
-          "$RUNNER_TEMP/venv/bin/python" store_submit.py --submit
+          py="$RUNNER_TEMP/venv/bin/python"
+          "$py" -m pip install -q playwright
+          report(){
+            "$py" - "$1" <<'PY'
+          import re,sys
+          data=open(sys.argv[1],errors='ignore').read()
+          for line in data.splitlines():
+              if line.startswith(('FAIL','PASS','Failed','AssertionError','pageerror','console:','Error:','Traceback','TimeoutError','Offline ','Standalone ','ModuleNotFoundError')):print(re.sub(r'(?:file|blob|data):[^ ]+','[asset]',line)[:180])
+          PY
+          }
+          failed=0
+          "$py" portable/check_frames.py . > "$RUNNER_TEMP/phone.txt" 2>&1 || failed=1
+          report "$RUNNER_TEMP/phone.txt"
+          cp portable/*.mjs src/
+          "$py" portable/check_frames.py . --web > "$RUNNER_TEMP/web.txt" 2>&1 || failed=1
+          report "$RUNNER_TEMP/web.txt"
+          "$py" portable/bundle.py . game.html
+          "$py" portable/test.py game.html > "$RUNNER_TEMP/test.txt" 2>&1 || failed=1
+          report "$RUNNER_TEMP/test.txt"
+          exit "$failed"
