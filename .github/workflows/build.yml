@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
-    if: github.event.before == 'a713eddb132066f186d79fc22b5c8e1dc4b643a6'
+    if: github.event.before == '9035e6e16eef4d595f98841b9bb7134664d9b985'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
@@ -50,7 +50,7 @@ jobs:
           key=X25519PrivateKey.from_private_bytes(cipher.decrypt(wrapped[:12],wrapped[12:],aad))
           source=root/'work'
           source.mkdir()
-          for name,digest in [('project','d6c3872666e90ab10ff81b160eb42098909be3ba083b82ec561ae75e2e1b5171'),('scripts','5e1a69d25c7592fd43d18f59f18938d514f641b0d2ef00a58a11a075e01eb45a')]:
+          for name,digest in [('project','d6c3872666e90ab10ff81b160eb42098909be3ba083b82ec561ae75e2e1b5171'),('scripts','829f37a7f3f0bef8a73bdd0beac4c2f88427423be63d62148b158c7d1ecaa8fe')]:
               raw=b''.join(p.read_bytes() for p in sorted(Path('input').glob(('qa' if name=='scripts' else name)+'*')))
               assert hashlib.sha256(raw).hexdigest()==digest
               peer=X25519PublicKey.from_public_bytes(raw[:32])
