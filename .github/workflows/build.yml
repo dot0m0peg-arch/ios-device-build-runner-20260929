@@ -1,4 +1,4 @@
-name: Isolated simulator checks
+name: Read iOS review status
 on:
   push:
     branches: ["codex/ios-20261214-18-eb54"]
@@ -6,17 +6,13 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: simulator-eb54-18
+  group: ios-eb54-18
   cancel-in-progress: false
 jobs:
   build:
-    if: github.event.before == '492e2c38a7b70668765482bb2b607e9e06577f78'
-    strategy:
-      fail-fast: false
-      matrix:
-        model: [iPhone-17-Pro-Max, iPhone-16e]
-    runs-on: xcode-27
-    timeout-minutes: 18
+    if: github.event.before == '2d2ea7b3a2c033ef0a4dfb3cbcd254eacc1a35d4'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
@@ -66,45 +62,20 @@ jobs:
                   assert all(not p.startswith('/') and '..' not in p.split('/') and not (source/p).exists() for p in z.namelist())
                   z.extractall(source)
           PY
-      - name: Verify simulator and release inputs
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/work"
-          bash ios/ci/pick-xcode.sh > "$RUNNER_TEMP/sdk.log" 2>&1
-          bash ios/ci/stage-www.sh --variant combined > "$RUNNER_TEMP/stage.log" 2>&1
-          node tests/check_frames.mjs . > "$RUNNER_TEMP/frame.log" 2>&1
-          printf '{"type":"module"}\n' > package.json
-          node tests/phone-frame.mjs > "$RUNNER_TEMP/phone.log" 2>&1
-          echo 'Verified offline assets, frame ordering and touch layout'
-      - name: Run isolated simulator test
+      - name: Read the App Store state without making changes
         env:
-          SIMULATOR: ${{ matrix.model }}
+          ASC_KEY_P8: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
+          ASC_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
         run: |
-          set -euo pipefail
           cd "$RUNNER_TEMP/work"
-          python3 - <<'PY'
-          from pathlib import Path
-          import os
-          p=Path("ios/ci/check.sh")
-          text=p.read_text()
-          models='for model in iPhone-17-Pro-Max iPhone-16e; do'
-          assert models in text and os.environ['SIMULATOR'] in ('iPhone-17-Pro-Max','iPhone-16e')
-          p.write_text(text.replace(models,'for model in "$SIMULATOR"; do'))
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import store_submit as a
+          app, = a.call('apps',{'filter[bundleId]':a.BUNDLE})['data']
+          assert app['attributes']['bundleId']==a.BUNDLE
+          v, = [v for v in a.call('apps/'+app['id']+'/appStoreVersions', {'filter[platform]':'IOS','limit':50})['data'] if v['attributes']['versionString']==a.VERSION]
+          info,_=a.version_info(v['id'])
+          build=a.call('builds/'+a.relation(info,'build'))['data']
+          assert build['attributes']['version']==a.BUILD
+          print('VERIFIED_STATE',a.state(info),info['attributes']['releaseType'],build['attributes']['processingState'])
           PY
-          bash ios/ci/check.sh > "$RUNNER_TEMP/sim.log" 2>&1 &
-          proc=$!
-          while kill -0 "$proc" 2>/dev/null; do
-            sleep 25
-            python3 - <<'PY'
-          from pathlib import Path
-          import os
-          data=Path(os.environ['RUNNER_TEMP'],'sim.log').read_text(errors='ignore')
-          events=['BUILD SUCCEEDED','TEST BUILD SUCCEEDED','Booted','Device already booted','Finished','Test Suite','Test Case','started.','passed (','failed (','Testing started','Timed out','TEST SUCCEEDED','TEST FAILED','RuntimeError']
-          print('Progress indicators:',{e:data.count(e) for e in events if e in data})
-          PY
-          done
-          if ! wait "$proc"; then
-            grep -Eo 'XCTAssert[A-Za-z]+ failed|TEST FAILED|BUILD FAILED|Testing failed|Timeout|Timed out|RuntimeError|error: [A-Za-z ]{1,42}|[A-Za-z]+Error: [A-Za-z ]{1,48}' "$RUNNER_TEMP/sim.log" | tail -15 || true
-            exit 1
-          fi
-          echo 'Device verification passed'
