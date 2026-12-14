@@ -1,4 +1,4 @@
-name: Offline rendering checks
+name: Isolated simulator checks
 on:
   push:
     branches: ["codex/ios-20261214-18-eb54"]
@@ -6,13 +6,17 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: desktop-eb54-18
+  group: simulator-eb54-18
   cancel-in-progress: false
 jobs:
   build:
-    if: github.event.before == 'e9fee2bf40d8e8436c98e06215a19515d0c2b371'
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
+    if: github.event.before == '492e2c38a7b70668765482bb2b607e9e06577f78'
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [iPhone-17-Pro-Max, iPhone-16e]
+    runs-on: xcode-27
+    timeout-minutes: 18
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
@@ -50,8 +54,8 @@ jobs:
           key=X25519PrivateKey.from_private_bytes(cipher.decrypt(wrapped[:12],wrapped[12:],aad))
           source=root/'work'
           source.mkdir()
-          for name,digest in [('project','d6c3872666e90ab10ff81b160eb42098909be3ba083b82ec561ae75e2e1b5171'),('scripts','3a1e9f3f70f01d93b992cce2167b4b9ecbcb1f9410749a68a9741208e118d4f6')]:
-              raw=b''.join(p.read_bytes() for p in sorted(Path('input').glob(('qa' if name=='scripts' else name)+'*')))
+          for name,digest in [('project','d6c3872666e90ab10ff81b160eb42098909be3ba083b82ec561ae75e2e1b5171'),('scripts','25eab9c58f82e230e47aa01badfcdfd0dde5f5a190df3c3154d5ec8e117bb4ad')]:
+              raw=b''.join(p.read_bytes() for p in sorted(Path('input').glob(name+'*')))
               assert hashlib.sha256(raw).hexdigest()==digest
               peer=X25519PublicKey.from_public_bytes(raw[:32])
               nonce=raw[32:44]
@@ -62,23 +66,45 @@ jobs:
                   assert all(not p.startswith('/') and '..' not in p.split('/') and not (source/p).exists() for p in z.namelist())
                   z.extractall(source)
           PY
-      - name: Test frame output and offline game resources
+      - name: Verify simulator and release inputs
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/work"
-          py="$RUNNER_TEMP/venv/bin/python"
-          "$py" -m pip install -q playwright
-          report(){
-            "$py" - "$1" <<'PY'
-          import re,sys
-          data=open(sys.argv[1],errors='ignore').read()
-          for line in data.splitlines():
-              if line.startswith(('FAIL','PASS','Failed','AssertionError','pageerror','console:','Error:','Traceback','TimeoutError','Offline ','Standalone ','ModuleNotFoundError')):print(re.sub(r'(?:file|blob|data):[^ ]+','[asset]',line)[:180])
+          bash ios/ci/pick-xcode.sh > "$RUNNER_TEMP/sdk.log" 2>&1
+          bash ios/ci/stage-www.sh --variant combined > "$RUNNER_TEMP/stage.log" 2>&1
+          node tests/check_frames.mjs . > "$RUNNER_TEMP/frame.log" 2>&1
+          printf '{"type":"module"}\n' > package.json
+          node tests/phone-frame.mjs > "$RUNNER_TEMP/phone.log" 2>&1
+          echo 'Verified offline assets, frame ordering and touch layout'
+      - name: Run isolated simulator test
+        env:
+          SIMULATOR: ${{ matrix.model }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/work"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p=Path("ios/ci/check.sh")
+          text=p.read_text()
+          models='for model in iPhone-17-Pro-Max iPhone-16e; do'
+          assert models in text and os.environ['SIMULATOR'] in ('iPhone-17-Pro-Max','iPhone-16e')
+          p.write_text(text.replace(models,'for model in "$SIMULATOR"; do'))
           PY
-          }
-          failed=0
-          cp portable/*.mjs src/
-          "$py" portable/bundle.py . game.html
-          "$py" portable/test.py game.html > "$RUNNER_TEMP/test.txt" 2>&1 || failed=1
-          report "$RUNNER_TEMP/test.txt"
-          exit "$failed"
+          bash ios/ci/check.sh > "$RUNNER_TEMP/sim.log" 2>&1 &
+          proc=$!
+          while kill -0 "$proc" 2>/dev/null; do
+            sleep 25
+            python3 - <<'PY'
+          from pathlib import Path
+          import os
+          data=Path(os.environ['RUNNER_TEMP'],'sim.log').read_text(errors='ignore')
+          events=['BUILD SUCCEEDED','TEST BUILD SUCCEEDED','Booted','Device already booted','Finished','Test Suite','Test Case','started.','passed (','failed (','Testing started','Timed out','TEST SUCCEEDED','TEST FAILED','RuntimeError']
+          print('Progress indicators:',{e:data.count(e) for e in events if e in data})
+          PY
+          done
+          if ! wait "$proc"; then
+            grep -Eo 'XCTAssert[A-Za-z]+ failed|TEST FAILED|BUILD FAILED|Testing failed|Timeout|Timed out|RuntimeError|error: [A-Za-z ]{1,42}|[A-Za-z]+Error: [A-Za-z ]{1,48}' "$RUNNER_TEMP/sim.log" | tail -15 || true
+            exit 1
+          fi
+          echo 'Device verification passed'
