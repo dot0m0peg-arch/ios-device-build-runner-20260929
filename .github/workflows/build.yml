@@ -1,38 +1,111 @@
-name: Encrypted iOS intake
+name: Encrypted iOS build
 on:
   push:
     branches: ["codex/ios-20261214-18-eb54"]
 permissions:
   contents: read
+  actions: read
+concurrency:
+  group: ios-eb54-18
+  cancel-in-progress: false
 jobs:
-  intake:
-    if: github.event.before == 'b5072fb268388b472d9acd8d6d732feb795118c9'
-    runs-on: ubuntu-latest
-    timeout-minutes: 6
+  build:
+    if: github.event.before == '59a0fcb5ffa9902510699d44ba08ee6209a658b2'
+    runs-on: xcode-27
+    timeout-minutes: 55
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
-      - name: Prepare build environment
+      - name: Check out encrypted inputs
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: { fetch-depth: 1, persist-credentials: false }
+      - name: Prepare toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          umask 077
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q cryptography==50.0.1
-      - name: Create one-time public encryption key
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet cryptography==50.0.1
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16718545827/zip" > "$RUNNER_TEMP/intake.zip"
+          cd "$RUNNER_TEMP"
+          echo '8fa8d238982adc79b31ef0252d2ca450f3d23f8681f5fd615d3f5c2b0669a1bf  intake.zip' | shasum -a 256 -c -
+      - name: Verify and decrypt the source and release tools
         env:
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
         run: |
+          set -euo pipefail
+          umask 077
           "$RUNNER_TEMP/venv/bin/python" - <<'PY'
-          from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          import os,io,hashlib,zipfile
           from pathlib import Path
-          import os
-          key=X25519PrivateKey.generate()
+          from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey,X25519PublicKey
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+          from cryptography.hazmat.primitives import hashes
+          root=Path(os.environ['RUNNER_TEMP'])
           aad=('ios-intake:'+os.environ['GITHUB_REF_NAME']).encode()
-          nonce=os.urandom(12)
           cipher=AESGCM(bytes.fromhex(os.environ.pop('IPA_KEY_HEX')))
-          Path(os.environ['RUNNER_TEMP'],'envelope.enc').write_bytes(nonce+cipher.encrypt(nonce,key.private_bytes_raw(),aad))
-          print("PUBLIC_INPUT_KEY="+key.public_key().public_bytes_raw().hex())
+          wrapped=zipfile.ZipFile(root/'intake.zip').read('envelope.enc')
+          key=X25519PrivateKey.from_private_bytes(cipher.decrypt(wrapped[:12],wrapped[12:],aad))
+          source=root/'work'
+          source.mkdir()
+          for name,digest in [('project','d6c3872666e90ab10ff81b160eb42098909be3ba083b82ec561ae75e2e1b5171'),('scripts','25eab9c58f82e230e47aa01badfcdfd0dde5f5a190df3c3154d5ec8e117bb4ad')]:
+              raw=b''.join(p.read_bytes() for p in sorted(Path('input').glob(name+'*')))
+              assert hashlib.sha256(raw).hexdigest()==digest
+              peer=X25519PublicKey.from_public_bytes(raw[:32])
+              nonce=raw[32:44]
+              info=aad+b':'+name.encode()
+              session=HKDF(algorithm=hashes.SHA256(),length=32,salt=nonce,info=info).derive(key.exchange(peer))
+              data=AESGCM(session).decrypt(nonce,raw[44:],info)
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  assert all(not p.startswith('/') and '..' not in p.split('/') and not (source/p).exists() for p in z.namelist())
+                  z.extractall(source)
           PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: intake
-          path: ${{ runner.temp }}/envelope.enc
-          if-no-files-found: error
-          retention-days: 1
+      - name: Verify simulator and release inputs
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/work"
+          bash ios/ci/pick-xcode.sh > "$RUNNER_TEMP/sdk.log" 2>&1
+          bash ios/ci/stage-www.sh --variant combined > "$RUNNER_TEMP/stage.log" 2>&1
+          node tests/check_frames.mjs . > "$RUNNER_TEMP/frame.log" 2>&1
+          printf '{"type":"module"}\n' > package.json
+          node tests/phone-frame.mjs > "$RUNNER_TEMP/phone.log" 2>&1
+          echo 'Verified offline assets, frame ordering and touch layout'
+      - name: Check distribution profile
+        env:
+          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
+          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
+          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
+          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
+          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          cd "$RUNNER_TEMP/work"
+          "$RUNNER_TEMP/venv/bin/python" profile.py --check-only
+      - name: Run the two iPhone simulators
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/work"
+          if ! bash ios/ci/check.sh > "$RUNNER_TEMP/sim.log" 2>&1; then
+            grep -Eo 'XCTAssert[A-Za-z]+ failed|TEST FAILED|BUILD FAILED|Testing failed|Timeout|Timed out|RuntimeError|error: [A-Za-z ]{1,42}' "$RUNNER_TEMP/sim.log" | tail -10 || true
+            exit 1
+          fi
+          echo 'Both iPhone simulator checks passed'
+      - name: Sign, verify and upload this build
+        env:
+          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
+          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
+          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
+          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
+          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          cd "$RUNNER_TEMP/work"
+          "$RUNNER_TEMP/venv/bin/python" profile.py
+      - name: Verify processing and submit the tested update
+        env:
+          ASC_KEY_P8: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
+          ASC_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          cd "$RUNNER_TEMP/work"
+          "$RUNNER_TEMP/venv/bin/python" store_submit.py --submit
