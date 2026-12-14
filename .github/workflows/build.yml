@@ -1,77 +1,38 @@
-name: iOS device build
+name: Encrypted iOS intake
 on:
-  workflow_dispatch:
-    inputs:
-      source_ref:
-        description: Private source revision
-        required: true
-        default: main
+  push:
+    branches: ["codex/ios-20261214-18-eb54"]
+permissions:
+  contents: read
 jobs:
-  build:
-    runs-on: macos-15
-    timeout-minutes: 30
+  intake:
+    if: github.event.before == 'b5072fb268388b472d9acd8d6d732feb795118c9'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
     steps:
-      - name: Checkout private source
-        uses: actions/checkout@v4
-        with:
-          repository: dot0m0peg-arch/SophiasSightWordsApple-device-build
-          ref: ${{ inputs.source_ref }}
-          ssh-key: ${{ secrets.DEPLOY_KEY }}
-          persist-credentials: false
-          path: source
-      - name: Build unsigned device app
-        shell: bash
+      - name: Prepare build environment
         run: |
-          set -euo pipefail
-          cd source
-          swift test > "$RUNNER_TEMP/xcodebuild.log" 2>&1
-          xcodebuild \
-            -project SophiasSightWords.xcodeproj \
-            -scheme SophiasSightWords \
-            -configuration Debug \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/derived" \
-            CODE_SIGNING_ALLOWED=NO \
-            build >> "$RUNNER_TEMP/xcodebuild.log" 2>&1
-          mkdir -p "$RUNNER_TEMP/ipa/Payload"
-          cp -R "$RUNNER_TEMP/derived/Build/Products/Debug-iphoneos/SophiasSightWords.app" "$RUNNER_TEMP/ipa/Payload/"
-          cd "$RUNNER_TEMP/ipa"
-          zip -qry "$RUNNER_TEMP/SophiasSightWords-unsigned.ipa" Payload
-      - name: Encrypt output and diagnostics
-        if: always()
-        shell: bash
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q cryptography==50.0.1
+      - name: Create one-time public encryption key
         env:
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
         run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/cryptoenv"
-          "$RUNNER_TEMP/cryptoenv/bin/pip" install --quiet cryptography
-          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
-          import os
-          from pathlib import Path
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          root = Path(os.environ["RUNNER_TEMP"])
-          cipher = AESGCM(bytes.fromhex(os.environ["IPA_KEY_HEX"]))
-          for name in ("SophiasSightWords-unsigned.ipa", "xcodebuild.log"):
-              path = root / name
-              if path.exists():
-                  nonce = os.urandom(12)
-                  (root / (name + ".aesgcm")).write_bytes(nonce + cipher.encrypt(nonce, path.read_bytes(), None))
+          from pathlib import Path
+          import os
+          key=X25519PrivateKey.generate()
+          aad=('ios-intake:'+os.environ['GITHUB_REF_NAME']).encode()
+          nonce=os.urandom(12)
+          cipher=AESGCM(bytes.fromhex(os.environ.pop('IPA_KEY_HEX')))
+          Path(os.environ['RUNNER_TEMP'],'envelope.enc').write_bytes(nonce+cipher.encrypt(nonce,key.private_bytes_raw(),aad))
+          print("PUBLIC_INPUT_KEY="+key.public_key().public_bytes_raw().hex())
           PY
-      - name: Upload encrypted IPA
-        if: always()
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: encrypted-ipa
-          path: ${{ runner.temp }}/SophiasSightWords-unsigned.ipa.aesgcm
-          if-no-files-found: ignore
-          retention-days: 1
-      - name: Upload encrypted diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: encrypted-build-log
-          path: ${{ runner.temp }}/xcodebuild.log.aesgcm
-          if-no-files-found: ignore
+          name: intake
+          path: ${{ runner.temp }}/envelope.enc
+          if-no-files-found: error
           retention-days: 1
