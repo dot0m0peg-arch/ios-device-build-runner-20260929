@@ -113,6 +113,16 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               print('upload=' + str(upload).lower(), file=output)
           PY
+      - name: Leave simulator clock and battery at system defaults
+        run: |
+          python3 - <<'PY'
+          import os,pathlib
+          p=pathlib.Path(os.environ['P8_SOURCE'])/'release/run_ios.py'
+          v=p.read_text()
+          line='            override_status_bar(udid, case)'
+          assert v.count(line)==1
+          p.write_text(v.replace(line,"            print('Using native status bar')"))
+          PY
       - name: Exercise two iPhones, archive and verify the signed IPA
         env:
           APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
