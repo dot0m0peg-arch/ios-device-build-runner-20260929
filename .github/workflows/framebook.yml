@@ -1,0 +1,204 @@
+# Codex (worker for Command)
+name: Encrypted Framebook iOS CI
+run-name: Framebook iOS ${{ inputs.ticket }}
+on:
+  workflow_dispatch:
+    inputs:
+      ticket:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: encrypted-framebook-ios-ci
+  cancel-in-progress: false
+
+jobs:
+  framebook:
+    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      TICKET: ${{ inputs.ticket }}
+    steps:
+      - name: Prepare isolated build paths
+        run: |
+          set -euo pipefail
+          [[ "$TICKET" =~ ^[a-f0-9]{32}$ ]]
+          [[ "$GITHUB_REF" == "refs/heads/codex/framebook-ios-$TICKET" ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          root=$(mktemp -d "$RUNNER_TEMP/framebook-ios.XXXXXXXX")
+          printf 'BUILD_ROOT=%s\nOUT=%s/out\n' "$root" "$root" >> "$GITHUB_ENV"
+          mkdir "$root/out"
+
+      - name: Prepare encryption tools
+        id: tools
+        run: |
+          set -euo pipefail
+          if ! (python3 -m venv "$BUILD_ROOT/crypto" &&
+                "$BUILD_ROOT/crypto/bin/pip" install --quiet --only-binary=:all: cryptography==50.0.1) \
+                > "$OUT/setup.log" 2>&1; then
+            echo 'Encryption tool setup failed.'
+            exit 1
+          fi
+
+      - name: Authenticate and verify build inputs
+        id: inputs
+        env:
+          IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
+        run: |
+          set -euo pipefail
+          if ! "$BUILD_ROOT/crypto/bin/python" -B - > "$OUT/input.log" 2>&1 <<'PY'; then
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          from urllib.request import urlopen
+
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          env = os.environ
+          repo, branch = env['GITHUB_REPOSITORY'], env['GITHUB_REF_NAME']
+          base = f"https://raw.githubusercontent.com/{repo}/{env['GITHUB_SHA']}/framebook-input"
+          cipher = AESGCM(bytes.fromhex(env.pop('IPA_KEY_HEX')))
+          prefix = f'framebook-ios-v1|{repo}|{branch}|input|'
+          chunk_size = 8 * 1024**2
+          envelope_limit = chunk_size + 28
+
+          def read_input(file_id):
+              with urlopen(f'{base}/{file_id}.aesgcm', timeout=180) as response:
+                  envelope = response.read(envelope_limit + 1)
+              if not 28 <= len(envelope) <= envelope_limit:
+                  raise ValueError('Invalid encrypted input size')
+              return cipher.decrypt(envelope[:12], envelope[12:], (prefix + file_id).encode())
+
+          manifest = json.loads(read_input('index'))
+          files = manifest['files']
+          count = len(files) - 1
+          expected = {'001': 'qa/run_ci.py'}
+          expected.update({f'{part + 1:03d}': f'source.zip.part.{part:03d}' for part in range(1, count + 1)})
+          source_hash = manifest['input_sha256']
+          if not 1 <= count <= 99 or files != expected or not re.fullmatch(r'[a-f0-9]{64}', source_hash):
+              raise ValueError('Invalid input manifest')
+
+          root = Path(env['BUILD_ROOT']) / 'input'
+          (root / 'qa').mkdir(parents=True)
+          digest = hashlib.sha256()
+          with (root / 'source.zip').open('xb') as archive:
+              for part in range(1, count + 1):
+                  data = read_input(f'{part + 1:03d}')
+                  if not data or (part < count and len(data) != chunk_size):
+                      raise ValueError('Invalid source ZIP part length')
+                  archive.write(data)
+                  digest.update(data)
+          if digest.hexdigest() != source_hash:
+              raise ValueError('Input SHA-256 mismatch')
+          (root / 'qa/run_ci.py').write_bytes(read_input('001'))
+          (root.parent / 'source.sha256').write_text(source_hash, encoding='ascii')
+          PY
+            echo 'Input authentication failed. Inspect the encrypted evidence.'
+            exit 1
+          fi
+
+      - name: Check Xcode and run simulator and unsigned Release builds
+        id: builds
+        run: |
+          set -euo pipefail
+          if ! python3 -B "$BUILD_ROOT/input/qa/run_ci.py" > "$OUT/runner.log" 2>&1; then
+            echo 'Framebook CI failed. Inspect the encrypted evidence.'
+            exit 1
+          fi
+
+      - name: Encrypt evidence
+        id: seal
+        if: ${{ always() && env.OUT != '' && steps.tools.outcome == 'success' }}
+        env:
+          IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
+          INPUTS: ${{ steps.inputs.outcome }}
+          BUILDS: ${{ steps.builds.outcome }}
+        run: |
+          set -euo pipefail
+          if ! "$BUILD_ROOT/crypto/bin/python" -B - > /dev/null 2>&1 <<'PY'; then
+          import json
+          import os
+          from pathlib import Path
+
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          env = os.environ
+          prefix = '|'.join(('framebook-ios-v1', env['GITHUB_REPOSITORY'], env['GITHUB_REF_NAME'],
+                            'output', env['GITHUB_SHA'], env['GITHUB_RUN_ID'])) + '|'
+          cipher = AESGCM(bytes.fromhex(env.pop('IPA_KEY_HEX')))
+          source = Path(env['OUT'])
+          sealed = Path(env['BUILD_ROOT']) / 'sealed'
+          sealing = sealed.with_suffix('.part')
+          sealing.mkdir()
+
+          verdict = source / 'verdict.json'
+          if not verdict.exists():
+              verdict.write_text(json.dumps({
+                  'by': 'Codex (worker for Command)', 'status': 'fail',
+                  'inputs': env['INPUTS'], 'builds': env['BUILDS'],
+                  'repository': env['GITHUB_REPOSITORY'], 'branch': env['GITHUB_REF_NAME'],
+                  'workflow_commit': env['GITHUB_SHA'], 'run_id': env['GITHUB_RUN_ID'],
+              }) + '\n', encoding='utf-8')
+
+          def write_envelope(file_id, data):
+              nonce = os.urandom(12)
+              (sealing / (file_id + '.aesgcm')).write_bytes(
+                  nonce + cipher.encrypt(nonce, data, (prefix + file_id).encode())
+              )
+
+          index = {}
+          for folder, dirs, names in os.walk(source):
+              dirs[:] = sorted(name for name in dirs if not (Path(folder) / name).is_symlink())
+              for name in sorted(names):
+                  path = Path(folder) / name
+                  if path.is_symlink() or not path.is_file():
+                      continue
+                  file_id = f'{len(index) + 1:06d}'
+                  write_envelope(file_id, path.read_bytes())
+                  index[file_id] = path.relative_to(source).as_posix()
+          write_envelope('index', json.dumps(index).encode())
+          sealing.rename(sealed)
+          PY
+            echo 'Evidence encryption failed.'
+            exit 1
+          fi
+
+      - name: Retain encrypted evidence
+        if: ${{ always() && steps.seal.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: framebook-ios-encrypted-evidence
+          path: ${{ env.BUILD_ROOT }}/sealed/*.aesgcm
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Remove build scratch and test simulator
+        if: ${{ always() && env.BUILD_ROOT != '' }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_ROOT" == "$RUNNER_TEMP"/framebook-ios.???????? ]]
+          trap 'rm -rf -- "$BUILD_ROOT"' EXIT
+          if [[ -s "$BUILD_ROOT/simulator.udid" ]]; then
+            if ! python3 -B - > /dev/null 2>&1 <<'PY'; then
+          import os
+          from pathlib import Path
+          import subprocess
+
+          udid = (Path(os.environ['BUILD_ROOT']) / 'simulator.udid').read_text(encoding='ascii').strip()
+          env = dict(os.environ, DEVELOPER_DIR='/Applications/Xcode_27.2.app/Contents/Developer')
+          subprocess.run(['xcrun', 'simctl', 'delete', udid], env=env, timeout=45, check=True)
+          PY
+              echo 'Test simulator cleanup failed.'
+              exit 1
+            fi
+          fi
