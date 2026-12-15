@@ -1,5 +1,5 @@
 # P8 runner on the existing Apple build repository. Codex (worker for Command).
-name: Miner Mac 3.29 signed archive
+name: Miner Mac review recording
 on:
   workflow_dispatch:
     inputs:
@@ -65,34 +65,59 @@ jobs:
           game=root/'Apps/Miner3D/game'
           assert {f.relative_to(game).as_posix():hashlib.sha256(f.read_bytes()).hexdigest() for f in game.rglob('*') if f.is_file()}==json.loads((root/'release/expected-game-hashes.json').read_text())['Miner3D']
           PY
-      - name: Archive and verify signed Mac installer
-        env:
-          APP_KEY: Miner3D
-          PLATFORM: MAC_OS
-          APPLE_INSTALLER_P12: ${{ secrets.APPLE_INSTALLER_P12 }}
-          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
-          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
+      - name: Record local gameplay on Mac
         run: |
           set -euo pipefail
           export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
-          python3 "$P8_SOURCE/release/build_release.py"
-      - name: Validate and upload Miner Mac 3.29 build 30
-        env:
-          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
-          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
-          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
-        run: |
-          set -euo pipefail
-          export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
-          export API_PRIVATE_KEYS_DIR="$(mktemp -d)"
-          trap 'rm -f "$API_PRIVATE_KEYS_DIR/AuthKey_$APPLE_STORE_CONNECT_KEY_ID.p8"' EXIT
-          umask 077
-          printf '%s' "$APPLE_STORE_CONNECT_PRIVATE_KEY" > "$API_PRIVATE_KEYS_DIR/AuthKey_$APPLE_STORE_CONNECT_KEY_ID.p8"
-          files=("$RUNNER_TEMP"/release-output/*.pkg)
-          test "${#files[@]}" = 1
-          for op in --validate-app --upload-app; do
-            xcrun altool "$op" -f "${files[0]}" --type macos --apiKey "$APPLE_STORE_CONNECT_KEY_ID" --apiIssuer "$APPLE_STORE_CONNECT_ISSUER_ID" --output-format json > "$RUNNER_TEMP/release-output/$op.json"
-          done
+          cd "$P8_SOURCE"
+          mkdir -p "$RUNNER_TEMP/release-output"
+          xcodegen generate --spec project.json
+          xcodebuild -scheme Miner3D-Mac -configuration Release -derivedDataPath "$RUNNER_TEMP/dd" -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build -quiet
+          app="$RUNNER_TEMP/dd/Build/Products/Release/Miner3D.app"
+          python3 verify-built.py Miner3D-Mac "$app"
+          codesign -fs - --deep "$app"
+          cat > "$RUNNER_TEMP/tour.swift" <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          let app=NSRunningApplication(processIdentifier: Int32(CommandLine.arguments[1])!)!
+          app.activate(options: [.activateIgnoringOtherApps])
+          func key(_ k:Int,_ d:Double){
+            for down in [true,false]{
+              CGEvent(keyboardEventSource:nil, virtualKey:CGKeyCode(k),keyDown:down)?.postToPid(app.processIdentifier)
+              Thread.sleep(forTimeInterval:down ? d:0.4)
+            }
+          }
+          for _ in 0..<45 {
+            let ws=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as! [[String:Any]]
+            if let w=ws.first(where:{($0["kCGWindowOwnerPID"] as? Int32)==app.processIdentifier && ($0["kCGWindowLayer"] as? Int)==0}),let r=CGRect(dictionaryRepresentation:w["kCGWindowBounds"] as! CFDictionary),r.width>600 {
+              let id=(w["kCGWindowNumber"] as! NSNumber).stringValue
+              let p=Process();p.executableURL=URL(fileURLWithPath:"/usr/sbin/screencapture")
+              p.arguments=["-x","-v","-V","55","-l",id,CommandLine.arguments[2]]
+              try p.run()
+              Thread.sleep(forTimeInterval:11)
+              func click(_ x:Double,_ y:Double){
+                let point=CGPoint(x:r.minX+r.width*x,y:r.minY+r.height*y)
+                for t:CGEventType in [.mouseMoved,.leftMouseDown,.leftMouseUp] {
+                  CGEvent(mouseEventSource:nil,mouseType:t,mouseCursorPosition:point,mouseButton:.left)?.postToPid(app.processIdentifier)
+                  Thread.sleep(forTimeInterval:0.1)
+                }
+              }
+              click(0.5,0.57)
+              Thread.sleep(forTimeInterval:4)
+              click(0.5,0.61)
+              Thread.sleep(forTimeInterval:4)
+              key(53,0.2); key(13,3);key(2,2);key(49,3);key(0,3);key(13,3);key(49,3);key(14,0.4)
+              p.waitUntilExit();exit(p.terminationStatus)
+            }
+            Thread.sleep(forTimeInterval:0.3)
+          }
+          exit(3)
+          SWIFT
+          swiftc "$RUNNER_TEMP/tour.swift" -o "$RUNNER_TEMP/tour"
+          "$app/Contents/MacOS/Miner3D" > "$RUNNER_TEMP/release-output/launch.log" 2>&1 &
+          pid=$!
+          "$RUNNER_TEMP/tour" "$pid" "$RUNNER_TEMP/release-output/review.mov"
+          test -s "$RUNNER_TEMP/release-output/review.mov"
       - name: Encrypt signed packages and simulator evidence
         if: always()
         env:
@@ -105,7 +130,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: p8-${{ matrix.app }}-encrypted
+          name: mac-recording-encrypted
           path: ${{ runner.temp }}/encrypted-release/*.aesgcm
           retention-days: 7
           if-no-files-found: ignore
