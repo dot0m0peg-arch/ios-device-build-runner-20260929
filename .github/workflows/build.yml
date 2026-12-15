@@ -1,5 +1,5 @@
 # P8 runner on the existing Apple build repository. Codex (worker for Command).
-name: Miner Mac 3.29 signed archive
+name: Miner Mac review recording
 on:
   workflow_dispatch:
     inputs:
@@ -65,34 +65,67 @@ jobs:
           game=root/'Apps/Miner3D/game'
           assert {f.relative_to(game).as_posix():hashlib.sha256(f.read_bytes()).hexdigest() for f in game.rglob('*') if f.is_file()}==json.loads((root/'release/expected-game-hashes.json').read_text())['Miner3D']
           PY
-      - name: Archive and verify signed Mac installer
-        env:
-          APP_KEY: Miner3D
-          PLATFORM: MAC_OS
-          APPLE_INSTALLER_P12: ${{ secrets.APPLE_INSTALLER_P12 }}
-          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
-          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
+      - name: Record local gameplay on Mac
         run: |
           set -euo pipefail
           export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
-          python3 "$P8_SOURCE/release/build_release.py"
-      - name: Validate and upload Miner Mac 3.29 build 30
-        env:
-          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
-          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
-          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
-        run: |
-          set -euo pipefail
-          export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer
-          export API_PRIVATE_KEYS_DIR="$(mktemp -d)"
-          trap 'rm -f "$API_PRIVATE_KEYS_DIR/AuthKey_$APPLE_STORE_CONNECT_KEY_ID.p8"' EXIT
-          umask 077
-          printf '%s' "$APPLE_STORE_CONNECT_PRIVATE_KEY" > "$API_PRIVATE_KEYS_DIR/AuthKey_$APPLE_STORE_CONNECT_KEY_ID.p8"
-          files=("$RUNNER_TEMP"/release-output/*.pkg)
-          test "${#files[@]}" = 1
-          for op in --validate-app --upload-app; do
-            xcrun altool "$op" -f "${files[0]}" --type macos --apiKey "$APPLE_STORE_CONNECT_KEY_ID" --apiIssuer "$APPLE_STORE_CONNECT_ISSUER_ID" --output-format json > "$RUNNER_TEMP/release-output/$op.json"
-          done
+          cd "$P8_SOURCE"
+          mkdir -p "$RUNNER_TEMP/release-output"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("Sources/GameSession.swift")
+          line="webView.load(URLRequest(url: GameFiles.entryPoint))"
+          v=p.read_text()
+          assert v.count(line)==1
+          p.write_text(v.replace(line,line+"""
+                  Task { @MainActor in
+                      let folder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TOUR_DIR"]!)
+                      let start=Date()
+                      var idx=0
+                      var play:Date?
+                      var events:[(Double,String)]=[(4,"Escape"),(6,"+KeyW"),(10,"-KeyW"),(11,"+KeyD"),(14,"-KeyD"),(15,"KeyO"),(20,"KeyO"),(22,"+KeyW"),(27,"-KeyW"),(28,"+Space"),(32,"-Space"),(33,"KeyR"),(35,"+KeyA"),(38,"-KeyA")]
+                      while Date().timeIntervalSince(start)<110 {
+                          if play == nil && Date().timeIntervalSince(start)>5 {
+                              if let ok=try? await self.webView.evaluateJavaScript("(()=>{let b=document.getElementById('tPlay');if(b && !b.disabled && b.offsetWidth){b.click();return true}return false})()") as? Bool,ok {play=Date()}
+                          }
+                          if let began=play {
+                              let elapsed=Date().timeIntervalSince(began)
+                              if elapsed>41 {break}
+                              while let ev=events.first,elapsed>ev.0 {
+                                  events.removeFirst()
+                                  let name=ev.1.trimmingCharacters(in:CharacterSet(charactersIn:"+-"))
+                                  for action in (ev.1.hasPrefix("+") ? ["keydown"] : ev.1.hasPrefix("-") ? ["keyup"] : ["keydown","keyup"]) {
+                                      let script="window.dispatchEvent(new KeyboardEvent('"+action+"',{code:'"+name+"',bubbles:true}))"
+                                      _ = try? await self.webView.evaluateJavaScript(script)
+                                  }
+                              }
+                          }
+                          let cfg=WKSnapshotConfiguration()
+                          cfg.snapshotWidth=1024
+                          if self.webView.bounds.width>0,let img=try? await self.webView.takeSnapshot(configuration:cfg),let t=img.tiffRepresentation,let bmp=NSBitmapImageRep(data:t),let data=bmp.representation(using:.jpeg,properties:[.compressionFactor:0.84]){
+                              let name=String(format:"%08d.jpg",Int(Date().timeIntervalSince(start)*1000))
+                              try? data.write(to:folder.appendingPathComponent(name))
+                              idx+=1
+                          }
+                          try? await Task.sleep(nanoseconds:65000000)
+                      }
+                      if play != nil && idx>50 {try? Data("ok".utf8).write(to:folder.appendingPathComponent("done"))}
+                      NSApp.terminate(nil)
+                  }
+          """))
+          PY
+          xcodegen generate --spec project.json
+          xcodebuild -scheme Miner3D-Mac -configuration Release -derivedDataPath "$RUNNER_TEMP/dd" -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build -quiet
+          app="$RUNNER_TEMP/dd/Build/Products/Release/Miner3D.app"
+          python3 verify-built.py Miner3D-Mac "$app"
+          codesign -fs - --deep "$app"
+          export TOUR_DIR="$RUNNER_TEMP/frames"
+          mkdir -p "$TOUR_DIR"
+          open -n --env "TOUR_DIR=$TOUR_DIR" "$app"
+          for i in {1..135}; do if test -f "$TOUR_DIR/done"; then break; fi; sleep 1; done
+          cd "$TOUR_DIR"
+          zip -q -0 "$RUNNER_TEMP/release-output/capture.zip" *.jpg
+          test -f done
       - name: Encrypt signed packages and simulator evidence
         if: always()
         env:
@@ -105,7 +138,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: p8-${{ matrix.app }}-encrypted
+          name: mac-recording-encrypted
           path: ${{ runner.temp }}/encrypted-release/*.aesgcm
           retention-days: 7
           if-no-files-found: ignore
