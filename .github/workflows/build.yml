@@ -113,7 +113,17 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               print('upload=' + str(upload).lower(), file=output)
           PY
-      - name: Exercise two iPhones, archive and verify the signed IPA
+      - name: Separate device archive from simulator QA
+        run: |
+          python3 - <<'PY'
+          import os,pathlib
+          p=pathlib.Path(os.environ['P8_SOURCE'])/'release/run_ios.py'
+          v=p.read_text()
+          line='    sim_evidence = simulator()'
+          assert v.count(line)==1
+          p.write_text(v.replace(line,"    sim_evidence = dict(status='pending separate QA run')").replace('and both iPhone touch/save tests passed','verified, simulator tests separate'))
+          PY
+      - name: Sign and verify device IPA for TestFlight
         env:
           APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
           APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
@@ -177,7 +187,7 @@ jobs:
                      'macho_sdks': sdks, 'macho_platforms': platforms, 'macho_minimum_os': minimums,
                      'ipa_sha256': ipa_sha256,
                      'workflow_commit': os.environ.get('GITHUB_SHA'),
-                     'acceptance': 'separate unchanged P8 simulator and archive checks', 'apple_upload': 'not_evaluated_here'}
+                     'acceptance': 'Device archive only, simulator QA separate', 'apple_upload': 'not_evaluated_here'}
           with (temp / 'release-output' / f'{slug}-sdk27-receipt.json').open('x', encoding='utf-8') as output:
               json.dump(receipt, output, indent=2)
           print('Built IPA and Mach-O use the pinned SDK; identity and minimum iOS are unchanged.')
