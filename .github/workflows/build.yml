@@ -1,242 +1,128 @@
-name: Sophia stable SDK 27.2 reward regression and signed build 16 (harness v2)
-
-on: workflow_dispatch
-
+name: Encrypted iPad candidate
+run-name: Sight Words 2.2.6 iPad private candidate
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        required: true
+        type: string
 permissions:
-
   contents: read
-
+concurrency:
+  group: encrypted-ios-build
+  cancel-in-progress: false
 jobs:
-
-  release:
-    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/codex/sophia-reward16-v2-20261119'
-
+  private-build:
+    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/dot/sightwords226-ipad-private-20261216' && github.run_attempt == 1
     runs-on: xcode-27
-
-    timeout-minutes: 45
-
-    strategy:
-
-      fail-fast: false
-
-      max-parallel: 2
-
-      matrix:
-
-        include:
-
-          - {app: SophiasSightWords, platform: IOS}
-
-    env:
-
-      APP_KEY: ${{ matrix.app }}
-
-      PLATFORM: ${{ matrix.platform }}
-
-    steps:
-
-      - name: Select stable Xcode 27 and iPhoneOS SDK 27
+    timeout-minutes: 25
+    defaults:
+      run:
         shell: bash
+    steps:
+      - name: Prepare isolated build folder
         run: |
           set -euo pipefail
-          chosen=''
-          for app in /Applications/Xcode_27.2.app; do
-            developer="$app/Contents/Developer"
-            [[ -x "$developer/usr/bin/xcodebuild" ]] || continue
-            if ! info="$(DEVELOPER_DIR="$developer" xcodebuild -version)"; then continue; fi
-            version="$(printf '%s\n' "$info" | awk '/^Xcode / {print $2}')"
-            build="$(printf '%s\n' "$info" | awk '/^Build version / {print $3}')"
-            if ! sdk="$(DEVELOPER_DIR="$developer" xcrun --sdk iphoneos --show-sdk-version)"; then continue; fi
-            case "$version|$build|$sdk" in
-              '27.2|27B52|27.2') ;;
-              *) continue ;;
-            esac
-            chosen="$developer"
-            break
-          done
-          if [[ -z "$chosen" ]]; then
-            echo 'The runner has no allowlisted stable Xcode 27 / iPhoneOS 27 toolchain.' >&2
-            exit 1
-          fi
-          {
-            printf 'DEVELOPER_DIR=%s\n' "$chosen"
-            printf 'SOPHIA_RELEASE_XCODE_VERSION=%s\n' "$version"
-            printf 'SOPHIA_RELEASE_XCODE_BUILD=%s\n' "$build"
-            printf 'SOPHIA_RELEASE_IPHONE_SDK=%s\n' "$sdk"
-          } >> "$GITHUB_ENV"
-          printf 'Selected stable Xcode %s (%s) with iPhoneOS SDK %s.\n' "$version" "$build" "$sdk"
+          root=$(mktemp -d "$RUNNER_TEMP/sightwords-ipad.XXXXXXXX")
+          printf 'DOT_ROOT=%s\n' "$root" >>"$GITHUB_ENV"
+          mkdir "$root/source" "$root/plain" "$root/encrypted"
+          python3 -m venv "$root/crypto"
+          "$root/crypto/bin/pip" install --quiet --only-binary=:all: cryptography==50.0.1
 
-      - name: Prepare trusted build tools
-
-        run: |
-
-          set -euo pipefail
-
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-
-          brew install xcodegen
-
-          python3 -m venv "$RUNNER_TEMP/cryptoenv"
-
-          "$RUNNER_TEMP/cryptoenv/bin/pip" install --quiet cryptography==50.0.1
-
-      - name: Decrypt exact release inputs
-
+      - name: Authenticate encrypted source
         env:
-
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
-
-          GH_TOKEN: ${{ github.token }}
-
+          SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
-
           set -euo pipefail
-
-          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
-
-          from io import BytesIO
-
+          "$DOT_ROOT/crypto/bin/python" - <<'PY'
+          import hashlib,io,os,re,stat,zipfile
           from pathlib import Path
-
-          from zipfile import ZipFile
-
-          from urllib.request import Request,urlopen
-
+          from urllib.request import urlopen
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-          import hashlib,json,os
-
-          app=os.environ['APP_KEY']
-
-          repo=os.environ['GITHUB_REPOSITORY']
-
-          sha=os.environ['GITHUB_SHA']
-
-          api='https://api.github.com/repos/'+repo+'/git/trees/'+sha+'?recursive=1'
-
-          req=Request(api,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json'})
-
-          with urlopen(req,timeout=60) as response:tree=json.load(response)
-
-          assert not tree.get('truncated',False)
-
-          files={v['path']:v['sha'] for v in tree['tree'] if v['type']=='blob'}
-
-          cipher=AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
-
-          def download(name):
-
-              with urlopen('https://raw.githubusercontent.com/'+repo+'/'+sha+'/'+name,timeout=180) as response:data=response.read()
-
-              expected=hashlib.sha1(b'blob '+str(len(data)).encode()+b'\x00'+data).hexdigest()
-
-              assert expected==files[name],'Git object identity mismatch'
-
-              return data
-
-          encrypted=download('apple-port/sophia-store-sdk27-reward16-v2/source.aesgcm')
-
-          patch=cipher.decrypt(encrypted[:12],encrypted[12:],b'sophia-store-sdk27-reward16-v2-20261119')
-
-          root=Path(os.environ['RUNNER_TEMP'])/'apple-source'
-
-          root.mkdir()
-
-          with ZipFile(BytesIO(patch)) as layer:
-
-              for name in layer.namelist():assert (root/name).resolve().is_relative_to(root.resolve())
-
-              layer.extractall(root)
-
-          expected=json.loads((root/'release/expected-source-hashes.json').read_text())
-
-          for name,digest in expected.items():
-
-              assert hashlib.file_digest((root/name).open('rb'),'sha256').hexdigest()==digest,'Sophia source integrity mismatch'
-
-          print(app+': source integrity verified.')
-
+          sha=os.environ["GITHUB_SHA"]
+          expected=os.environ["SOURCE_SHA"]
+          assert re.fullmatch(r"[0-9a-f]{40}",sha) and re.fullmatch(r"[0-9a-f]{64}",expected)
+          repo=os.environ["GITHUB_REPOSITORY"]
+          key=bytes.fromhex(os.environ.pop("IPA_KEY_HEX"))
+          cipher=AESGCM(key)
+          chunks=[]
+          for i in range(3):
+              with urlopen(f"https://raw.githubusercontent.com/{repo}/{sha}/build-input/sightwords226-{i}.aesgcm",timeout=90) as r:
+                  encrypted=r.read(8*1024*1024+29)
+              assert 28<len(encrypted)<=8*1024*1024+28
+              chunks.append(cipher.decrypt(encrypted[:12],encrypted[12:],f"sightwords226-ipad-private-20261216|{i}".encode()))
+          raw=b"".join(chunks)
+          assert hashlib.sha256(raw).hexdigest()==expected
+          root=Path(os.environ["DOT_ROOT"])/"source"
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              items=z.infolist()
+              assert len(items)<3000 and sum(m.file_size for m in items)<110*1024*1024
+              assert all(re.fullmatch(r"[^\x00-\x1f\\:]+",m.filename) and not m.filename.startswith("/") and ".." not in Path(m.filename).parts and not stat.S_ISLNK(m.external_attr>>16) for m in items)
+              z.extractall(root)
           PY
 
-      - name: Verify reward flow in Light and Dark appearance on a native iPhone simulator
-        shell: bash
+      - name: Compile an unsigned iPad-compatible device app
         run: |
           set -euo pipefail
-          python="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3"
-          test -x "$python"
-          test "$("$python" --version)" = 'Python 3.12.10'
-          "$python" "$RUNNER_TEMP/apple-source/release/run_reward_regression.py"
-
-      - name: Sign validate and upload release candidate
-
-        env:
-
-          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
-
-          APPLE_INSTALLER_P12: ${{ secrets.APPLE_INSTALLER_P12 }}
-
-          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
-
-          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
-
-          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
-
-          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
-
-        run: python3 "$RUNNER_TEMP/apple-source/release/build_release.py"
-
-      - name: Encrypt packages and diagnostics
-
-        if: always()
-
-        env:
-
-          IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
-
-        run: |
-
-          set -euo pipefail
-
-          if [[ ! -x "$RUNNER_TEMP/cryptoenv/bin/python" ]]; then exit 0; fi
-
-          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
-
+          export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
+          xcodebuild -version >"$DOT_ROOT/plain/toolchain.txt"
+          xcodebuild -project "$DOT_ROOT/source/SophiasSightWords.xcodeproj" \
+            -scheme SophiasSightWords -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DOT_ROOT/derived" -jobs 2 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            ENABLE_DEBUG_DYLIB=NO build >"$DOT_ROOT/plain/device-build.log" 2>&1
+          app="$DOT_ROOT/derived/Build/Products/Release-iphoneos/SophiasSightWords.app"
+          mkdir "$DOT_ROOT/Payload"
+          /usr/bin/ditto "$app" "$DOT_ROOT/Payload/SophiasSightWords.app"
+          cd "$DOT_ROOT"
+          "$DOT_ROOT/crypto/bin/python" - <<'PY'
+          import hashlib,json,os,plistlib,subprocess
           from pathlib import Path
+          root=Path(os.environ["DOT_ROOT"])
+          app=root/"Payload/SophiasSightWords.app"
+          info=plistlib.loads((app/"Info.plist").read_bytes())
+          assert (info["CFBundleIdentifier"],info["CFBundleShortVersionString"],str(info["CFBundleVersion"]))==("com.charbej.sophias.sightwords","2.2.6","23")
+          assert 2 in info["UIDeviceFamily"]
+          assert "iPhoneOS" in info["CFBundleSupportedPlatforms"]
+          assets=app/"pip-evolution/renders"
+          assert sorted(r.name for r in assets.glob("*.png"))==[f"pip_stage_{i}.png" for i in range(27,47)]
+          vtool=subprocess.check_output(["xcrun","vtool","-show-build",str(app/info["CFBundleExecutable"])],text=True)
+          assert "platform IOS" in vtool and "IOSSIMULATOR" not in vtool
+          path=root/"plain/SophiasSightWords-226-23-unsigned.ipa"
+          subprocess.run(["/usr/bin/ditto","-c","-k","--keepParent",str(root/"Payload"),str(path)],check=True)
+          receipt={"version":"2.2.6","build":"23","bundle":info["CFBundleIdentifier"],"ipad":True,"platform":"iOS device","render_count":20,"ipa_sha256":hashlib.sha256(path.read_bytes()).hexdigest(),"signed":False,"installed":False,"uploaded_to_apple":False}
+          (root/"plain/receipt.json").write_text(json.dumps(receipt,indent=2))
+          PY
 
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
+      - name: Encrypt device package and private diagnostics
+        if: always()
+        env:
+          IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
+        run: |
+          set -euo pipefail
+          "$DOT_ROOT/crypto/bin/python" - <<'PY'
           import os
-
-          root=Path(os.environ['RUNNER_TEMP'])
-
-          dest=root/'encrypted-release'
-
-          dest.mkdir(exist_ok=True)
-
-          cipher=AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
-
-          for p in (root/'release-output').glob('*'):
-
-              if p.is_file():
-
-                  nonce=os.urandom(12)
-
-                  (dest/(p.name+'.aesgcm')).write_bytes(nonce+cipher.encrypt(nonce,p.read_bytes(),None))
-
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root=Path(os.environ["DOT_ROOT"])
+          cipher=AESGCM(bytes.fromhex(os.environ.pop("IPA_KEY_HEX")))
+          for p in sorted((root/"plain").iterdir()):
+              if not p.is_file():continue
+              nonce=os.urandom(12)
+              aad=("sightwords226-ipad-private-20261216|"+p.name).encode()
+              (root/"encrypted"/(p.name+".aesgcm")).write_bytes(nonce+cipher.encrypt(nonce,p.read_bytes(),aad))
           PY
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-
         if: always()
-
         with:
-
-          name: ${{ matrix.app }}-signed-release-encrypted
-
-          path: ${{ runner.temp }}/encrypted-release/*.aesgcm
-
+          name: ipad-device-226-encrypted
+          path: ${{ env.DOT_ROOT }}/encrypted/*.aesgcm
           retention-days: 3
 
-          if-no-files-found: ignore
-
+      - name: Close isolated build workspace
+        if: always()
+        run: |
+          set -euo pipefail
+          [[ -n "$DOT_ROOT" && "$DOT_ROOT" == "$RUNNER_TEMP"/sightwords-ipad.* ]]
+          rm -rf -- "$DOT_ROOT"
