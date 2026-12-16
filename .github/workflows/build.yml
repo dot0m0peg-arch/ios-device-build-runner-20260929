@@ -1,5 +1,5 @@
-name: Encrypted iPad candidate
-run-name: Sight Words 2.2.6 iPad private candidate
+name: iPad disposable save and Pip checks
+run-name: Sight Words 2.2.6 disposable save checks
 on:
   workflow_dispatch:
     inputs:
@@ -13,9 +13,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   private-build:
-    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/dot/sightwords226-ipad-private-20261216' && github.run_attempt == 1
+    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/dot/sightwords226-ipad-save-20261216' && github.run_attempt == 1
     runs-on: xcode-27
-    timeout-minutes: 25
+    timeout-minutes: 15
     defaults:
       run:
         shell: bash
@@ -62,38 +62,13 @@ jobs:
               z.extractall(root)
           PY
 
-      - name: Compile an unsigned iPad-compatible device app
+      - name: Check upgrade with disposable prior saves and verified art
         run: |
           set -euo pipefail
           export DEVELOPER_DIR="/Applications/Xcode_27.2.app/Contents/Developer"
-          xcodebuild -version >"$DOT_ROOT/plain/toolchain.txt"
-          xcodebuild -project "$DOT_ROOT/source/SophiasSightWords.xcodeproj" \
-            -scheme SophiasSightWords -configuration Release -destination 'generic/platform=iOS' \
-            -derivedDataPath "$DOT_ROOT/derived" -jobs 2 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            ENABLE_DEBUG_DYLIB=NO build >"$DOT_ROOT/plain/device-build.log" 2>&1
-          app="$DOT_ROOT/derived/Build/Products/Release-iphoneos/SophiasSightWords.app"
-          mkdir "$DOT_ROOT/Payload"
-          /usr/bin/ditto "$app" "$DOT_ROOT/Payload/SophiasSightWords.app"
-          cd "$DOT_ROOT"
-          "$DOT_ROOT/crypto/bin/python" - <<'PY'
-          import hashlib,json,os,plistlib,subprocess
-          from pathlib import Path
-          root=Path(os.environ["DOT_ROOT"])
-          app=root/"Payload/SophiasSightWords.app"
-          info=plistlib.loads((app/"Info.plist").read_bytes())
-          assert (info["CFBundleIdentifier"],info["CFBundleShortVersionString"],str(info["CFBundleVersion"]))==("com.charbej.sophias.sightwords","2.2.6","23")
-          assert 2 in info["UIDeviceFamily"]
-          assert "iPhoneOS" in info["CFBundleSupportedPlatforms"]
-          assets=app/"pip-evolution/renders"
-          assert sorted(r.name for r in assets.glob("*.png"))==[f"pip_stage_{i}.png" for i in range(27,47)]
-          vtool=subprocess.check_output(["xcrun","vtool","-show-build",str(app/info["CFBundleExecutable"])],text=True)
-          assert "platform IOS" in vtool and "IOSSIMULATOR" not in vtool
-          path=root/"plain/SophiasSightWords-226-23-unsigned.ipa"
-          subprocess.run(["/usr/bin/ditto","-c","-k","--keepParent",str(root/"Payload"),str(path)],check=True)
-          receipt={"version":"2.2.6","build":"23","bundle":info["CFBundleIdentifier"],"ipad":True,"platform":"iOS device","render_count":20,"ipa_sha256":hashlib.sha256(path.read_bytes()).hexdigest(),"signed":False,"installed":False,"uploaded_to_apple":False}
-          (root/"plain/receipt.json").write_text(json.dumps(receipt,indent=2))
-          PY
-
+          cd "$DOT_ROOT/source"
+          swift test --jobs 2 --filter 'PipGrowthTests|PipAssetCatalogTests|PipEvolutionIntegrationTests|WhatsNewAndStickerSpotTests' > "$DOT_ROOT/plain/swift-save-check.log" 2>&1
+          grep -q '0 failures' "$DOT_ROOT/plain/swift-save-check.log"
       - name: Encrypt device package and private diagnostics
         if: always()
         env:
@@ -116,7 +91,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: ipad-device-226-encrypted
+          name: ipad-save-226-encrypted
           path: ${{ env.DOT_ROOT }}/encrypted/*.aesgcm
           retention-days: 3
 
