@@ -1,6 +1,12 @@
-name: Sophia stable SDK 27.2 reward regression and signed build 16 (harness v2)
+name: Sophia iOS 2.2.10 build 29 Unicorn Race
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: 'Validate and upload this build after Command approval'
+        type: boolean
+        default: false
 
 permissions:
 
@@ -9,11 +15,11 @@ permissions:
 jobs:
 
   release:
-    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/codex/sophia-reward16-v2-20261119'
+    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/claude/sophia-2210-29-20261224-race'
 
     runs-on: xcode-27
 
-    timeout-minutes: 45
+    timeout-minutes: 230
 
     strategy:
 
@@ -35,37 +41,55 @@ jobs:
 
     steps:
 
-      - name: Select stable Xcode 27 and iPhoneOS SDK 27
+      - name: Assert exact SDK 27 toolchain
         shell: bash
+        env:
+          RUN_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          chosen=''
-          for app in /Applications/Xcode_27.2.app; do
-            developer="$app/Contents/Developer"
-            [[ -x "$developer/usr/bin/xcodebuild" ]] || continue
-            if ! info="$(DEVELOPER_DIR="$developer" xcodebuild -version)"; then continue; fi
-            version="$(printf '%s\n' "$info" | awk '/^Xcode / {print $2}')"
-            build="$(printf '%s\n' "$info" | awk '/^Build version / {print $3}')"
-            if ! sdk="$(DEVELOPER_DIR="$developer" xcrun --sdk iphoneos --show-sdk-version)"; then continue; fi
-            case "$version|$build|$sdk" in
-              '27.2|27B52|27.2') ;;
-              *) continue ;;
-            esac
-            chosen="$developer"
-            break
-          done
-          if [[ -z "$chosen" ]]; then
-            echo 'The runner has no allowlisted stable Xcode 27 / iPhoneOS 27 toolchain.' >&2
-            exit 1
-          fi
-          {
-            printf 'DEVELOPER_DIR=%s\n' "$chosen"
-            printf 'SOPHIA_RELEASE_XCODE_VERSION=%s\n' "$version"
-            printf 'SOPHIA_RELEASE_XCODE_BUILD=%s\n' "$build"
-            printf 'SOPHIA_RELEASE_IPHONE_SDK=%s\n' "$sdk"
-          } >> "$GITHUB_ENV"
-          printf 'Selected stable Xcode %s (%s) with iPhoneOS SDK %s.\n' "$version" "$build" "$sdk"
+          test "$RUN_REPOSITORY" = dot0m0peg-arch/ios-device-build-runner-20260929
+          python3 - <<'PY'
+          import datetime, json, os, pathlib, re, subprocess
 
+          pin = json.loads('{"developer_dir": "/Applications/Xcode_27.2.app/Contents/Developer", "iphoneos_sdk": "27.2", "iphonesimulator_sdk": "27.2", "minimum_upload_sdk_major": 27, "policy": "Exact stable allowlist; missing or mismatched tools fail without fallback.", "runner_label": "xcode-27", "schema_version": 1, "xcode_build": "27B52", "xcode_version": "27.2"}')
+          developer = pathlib.Path(pin['developer_dir'])
+          if not (developer / 'usr/bin/xcodebuild').is_file():
+              raise SystemExit('Required stable Xcode is absent; no fallback is permitted.')
+          env = dict(os.environ, DEVELOPER_DIR=str(developer))
+          def read(command):
+              return subprocess.run(command, env=env, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+          info = read([str(developer / 'usr/bin/xcodebuild'), '-version'])
+          version = re.search(r'^Xcode (\S+)$', info, re.M)
+          build = re.search(r'^Build version (\S+)$', info, re.M)
+          device = read(['/usr/bin/xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
+          simulator = read(['/usr/bin/xcrun', '--sdk', 'iphonesimulator', '--show-sdk-version'])
+          observed = (version.group(1) if version else None, build.group(1) if build else None, device, simulator)
+          expected = (pin['xcode_version'], pin['xcode_build'], pin['iphoneos_sdk'], pin['iphonesimulator_sdk'])
+          if observed != expected:
+              raise SystemExit(f'SDK allowlist mismatch: observed {observed}, expected {expected}.')
+          if int(device.split('.')[0]) < pin['minimum_upload_sdk_major'] or int(simulator.split('.')[0]) < pin['minimum_upload_sdk_major']:
+              raise SystemExit('SDK below the iOS 27 floor.')
+          for sdk, platform in (('iphoneos', 'iPhoneOS'), ('iphonesimulator', 'iPhoneSimulator')):
+              sdk_path = pathlib.Path(read(['/usr/bin/xcrun', '--sdk', sdk, '--show-sdk-path'])).resolve(strict=True)
+              sdk_root = developer / 'Platforms' / (platform + '.platform') / 'Developer/SDKs'
+              if not sdk_path.is_dir() or not sdk_path.is_relative_to(sdk_root.resolve(strict=True)) or not sdk_path.is_relative_to(developer.resolve(strict=True)):
+                  raise SystemExit(f'{sdk} resolves outside its pinned platform: {sdk_path}.')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              output.write('DEVELOPER_DIR=' + str(developer) + '\n')
+          receipt = dict(by='Claude (Command lane SIGHT-WORDS), Sophia 2.2.10 (29)', scope='toolchain_selection_only',
+                         observed_at_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                         xcode_version=observed[0], xcode_build=observed[1], iphoneos_sdk=device, iphonesimulator_sdk=simulator,
+                         developer_dir=str(developer), image_version=os.environ.get('ImageVersion'),
+                         workflow_commit=os.environ.get('GITHUB_SHA'), native_acceptance='run_audio_preflight.py')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as fh:
+              fh.write(f'SOPHIA_RELEASE_XCODE_VERSION={observed[0]}\nSOPHIA_RELEASE_XCODE_BUILD={observed[1]}\nSOPHIA_RELEASE_IPHONE_SDK={observed[2]}\n')
+          output_dir = pathlib.Path(os.environ['RUNNER_TEMP']) / 'release-output'
+          output_dir.mkdir()
+          path = output_dir / 'sdk27-toolchain.json'
+          with path.open('x', encoding='utf-8') as output:
+              json.dump(receipt, output, indent=2)
+          print(f'Selected Xcode {observed[0]} ({observed[1]}), iPhoneOS {device}, iPhoneSimulator {simulator}.')
+          PY
       - name: Prepare trusted build tools
 
         run: |
@@ -75,7 +99,7 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-          brew install xcodegen
+          command -v xcodegen || brew install xcodegen
 
           python3 -m venv "$RUNNER_TEMP/cryptoenv"
 
@@ -135,9 +159,13 @@ jobs:
 
               return data
 
-          encrypted=download('apple-port/sophia-store-sdk27-reward16-v2/source.aesgcm')
-
-          patch=cipher.decrypt(encrypted[:12],encrypted[12:],b'sophia-store-sdk27-reward16-v2-20261119')
+          blocks=[]
+          for index in range(6):
+              encrypted=download(f'apple-port/sophia-2210-29-20261224-race/source-{index}.aesgcm')
+              assert 28<len(encrypted)<=8*1024*1024+28
+              blocks.append(cipher.decrypt(encrypted[:12],encrypted[12:],f'sophia-2210-29-20261224-race|{index}'.encode()))
+          patch=b''.join(blocks)
+          assert hashlib.sha256(patch).hexdigest()=='3b58e071d5f46f5d92c0e978142d760322940aed1be21fb1edb2ccb4b12c624b'
 
           root=Path(os.environ['RUNNER_TEMP'])/'apple-source'
 
@@ -149,7 +177,12 @@ jobs:
 
               layer.extractall(root)
 
-          expected=json.loads((root/'release/expected-source-hashes.json').read_text())
+          member_hash_file=root/'release/expected-source-hashes.json'
+          assert hashlib.sha256(member_hash_file.read_bytes()).hexdigest()=='edac12caeb2bdd4d8e12f87d792c513d88ec2387036292f9024e49e1ef2a6b95','Wrong 2.2.10 build 29 candidate source manifest'
+          expected=json.loads(member_hash_file.read_text())
+          actual={p.relative_to(root).as_posix() for p in root.rglob('*')
+                  if p.is_file() and p.relative_to(root).parts[0]!='release'}
+          assert set(expected)==actual,'Sophia source member set mismatch'
 
           for name,digest in expected.items():
 
@@ -159,18 +192,19 @@ jobs:
 
           PY
 
-      - name: Verify reward flow in Light and Dark appearance on a native iPhone simulator
+      - name: Verify film transitions and disposable save compatibility
         shell: bash
         run: |
           set -euo pipefail
           python="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3"
           test -x "$python"
           test "$("$python" --version)" = 'Python 3.12.10'
-          "$python" "$RUNNER_TEMP/apple-source/release/run_reward_regression.py"
+          "$python" "$RUNNER_TEMP/apple-source/release/run_audio_preflight.py"
 
-      - name: Sign validate and upload release candidate
+      - name: Sign and verify release candidate
 
         env:
+          SOPHIA_UPLOAD: ${{ inputs.upload }}
 
           APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
 
@@ -184,7 +218,15 @@ jobs:
 
           APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
 
-        run: python3 "$RUNNER_TEMP/apple-source/release/build_release.py"
+        run: |
+          "$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3" "$RUNNER_TEMP/apple-source/release/build_release.py"
+
+      - name: Play the race screens on simulators
+        if: ${{ !inputs.upload && !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 45
+        run: |
+          "$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3" "$RUNNER_TEMP/apple-source/release/race_sim.py"
 
       - name: Encrypt packages and diagnostics
 
@@ -239,4 +281,3 @@ jobs:
           retention-days: 3
 
           if-no-files-found: ignore
-
