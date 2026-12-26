@@ -1,4 +1,4 @@
-name: Sophia iOS 2.2.10 build 30 Unicorn Race spacing
+﻿name: Sophia build30 single-device QA retry (no upload)
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ permissions:
 jobs:
 
   release:
-    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/claude/sophia-2210-30-20261226-solo-race'
+    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/claude/sophia-2210-30-20261226-device-retry'
 
     runs-on: xcode-27
 
@@ -25,13 +25,14 @@ jobs:
 
       fail-fast: false
 
-      max-parallel: 2
+      max-parallel: 1
 
       matrix:
 
         include:
 
-          - {app: SophiasSightWords, platform: IOS}
+          - {app: SophiasSightWords, platform: IOS, qa: ipad-solo}
+          - {app: SophiasSightWords, platform: IOS, qa: iphone-friend}
 
     env:
 
@@ -192,41 +193,138 @@ jobs:
 
           PY
 
-      - name: Verify film transitions and disposable save compatibility
+      - name: iPad-only clean simulator SOLO visual QA
+        if: matrix.qa == 'ipad-solo'
         shell: bash
+        timeout-minutes: 65
         run: |
           set -euo pipefail
-          python="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3"
-          test -x "$python"
-          test "$("$python" --version)" = 'Python 3.12.10'
-          "$python" "$RUNNER_TEMP/apple-source/release/run_audio_preflight.py"
+          "$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3" - <<'PY'
+          import json, os, subprocess, time, traceback, hashlib
+          from pathlib import Path
+          T=Path(os.environ['RUNNER_TEMP']); SRC=T/'apple-source'; OUT=T/'release-output'; BUNDLE='com.charbej.sophias.sightwords'
+          # Exact production ChildUI remains unchanged. Only launch routing in the DEBUG build is instrumented.
+          p=SRC/'App/SophiaAppView.swift'; content=p.read_text()
+          old='if let step = ProcessInfo.processInfo.environment["RACE_TEST_STEP"] { screen = step == "entry" ? "picker" : "race" }'
+          new="""if let step = ProcessInfo.processInfo.environment["RACE_TEST_STEP"] {
+                          if step.hasPrefix("solo-") {
+                              game = "race"
+                              race = UnicornRace()
+                              data.muted = true
+                              nextQuestion()
+                              screen = "play"
+                              if step != "solo-ready" {
+                                  race.start()
+                                  if step == "solo-mid" { for _ in 0..<5 { race.answer(correct: true); race.tick(1000) }; race.answer(correct: false) }
+                                  if step == "solo-finish" { for _ in 0..<12 { race.answer(correct: true); race.tick(250) } }
+                              }
+                              print("SOLO QA " + step + " phase=" + race.phase.rawValue + " hits=" + String(race.hits) + " misses=" + String(race.misses))
+                          } else { screen = step == "entry" ? "picker" : "race" }
+                      }"""
+          assert content.count(old)==1
+          child=SRC/'App/ChildUI.swift'; expected='fdb09696eb6dbd3b6bfdf10417bef8fb7cae0e9ef4d8fcf49e71be3c3583c7c3'
+          assert hashlib.sha256(child.read_bytes()).hexdigest()==expected 
+          p.write_text(content.replace(old,new),encoding='utf-8')
+          log=(OUT/'solo-visual-qa.log').open('w')
+          def sh(*args,timeout=120,env=None):
+              r=subprocess.run([str(a) for a in args],capture_output=True,text=True,timeout=timeout,env=env)
+              log.write('$ '+' '.join(map(str,args))[:400]+'\n'+(r.stdout+r.stderr)[-6000:]+'\n');log.flush()
+              if r.returncode: raise RuntimeError(str(args[:3])+' failed')
+              return r.stdout
+          result={'childUI_sha256':expected,'debug_launch_hook_only':True,'screens':[]}
+          try:
+              dd=T/'solo-sim-build'
+              sh('xcodebuild','-project',SRC/'SophiasSightWords.xcodeproj','-scheme','SophiasSightWords','-configuration','Debug','-sdk','iphonesimulator','-destination','generic/platform=iOS Simulator','-derivedDataPath',dd,'CODE_SIGNING_ALLOWED=NO','ARCHS=arm64','build',timeout=1500)
+              app=next((dd/'Build/Products').glob('*/SophiasSightWords.app'))
+              types=json.loads(sh('xcrun','simctl','list','devicetypes','-j'))['devicetypes']
+              for tag,names in [('ipad',['iPad Air 11','iPad Pro 11','iPad (A16)','iPad'])]:
+                  dt=next(t for n in names for t in types if n in t['name'])
+                  u=sh('xcrun','simctl','create','Sophia Build30 SOLO QA '+tag,dt['identifier'],'com.apple.CoreSimulator.SimRuntime.iOS-27-2').strip()
+                  try:
+                      sh('xcrun','simctl','boot',u,timeout=120);sh('xcrun','simctl','bootstatus',u,'-b',timeout=400); time.sleep(12)
+                      sh('xcrun','simctl','install',u,app,timeout=300)
+                      for step in ('entry','solo-ready','solo-start','solo-mid','solo-finish'):
+                          subprocess.run(['xcrun','simctl','terminate',u,BUNDLE],capture_output=True)
+                          sh('xcrun','simctl','launch',u,BUNDLE,env={**os.environ,'SIMCTL_CHILD_RACE_TEST_STEP':step})
+                          time.sleep(6)
+                          shot=OUT/f'solo-{tag}-{step}.png'
+                          sh('xcrun','simctl','io',u,'screenshot',str(shot),timeout=45)
+                          assert shot.stat().st_size>10000
+                          dims=sh('sips','-g','pixelWidth','-g','pixelHeight',shot)
+                          result['screens'].append({'model':dt['name'],'step':step,'file':shot.name,'sha256':hashlib.sha256(shot.read_bytes()).hexdigest(),'dimensions':dims.splitlines()[1:]})
+                  finally:
+                      subprocess.run(['xcrun','simctl','shutdown',u],capture_output=True)
+                      subprocess.run(['xcrun','simctl','delete',u],capture_output=True)
+              assert len(result['screens'])==5
+          except Exception:
+              result['error']=traceback.format_exc();raise
+          finally:
+              (OUT/'solo-visual-qa.json').write_text(json.dumps(result,indent=2))
+          PY
 
-      - name: Sign and verify release candidate
-
-        env:
-          SOPHIA_UPLOAD: ${{ inputs.upload }}
-
-          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
-
-          APPLE_INSTALLER_P12: ${{ secrets.APPLE_INSTALLER_P12 }}
-
-          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
-
-          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
-
-          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
-
-          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
-
+      - name: iPhone-only clean simulator friend race QA
+        if: matrix.qa == 'iphone-friend'
+        shell: bash
+        timeout-minutes: 65
         run: |
-          "$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3" "$RUNNER_TEMP/apple-source/release/build_release.py"
-
-      - name: Play the race screens on simulators
-        if: ${{ !inputs.upload && !cancelled() }}
-        continue-on-error: true
-        timeout-minutes: 45
-        run: |
-          "$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3" "$RUNNER_TEMP/apple-source/release/race_sim.py"
+          set -euo pipefail
+          "$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3" - <<'PY'
+          """Plays the race screens on the iPad and iPhone simulators against the contract's own host, and keeps pictures and film. Never blocks signing. Claude Duet, Dec 24 2026"""
+          import asyncio, json, os, subprocess, sys, time, traceback
+          from pathlib import Path
+          TEMP = Path(os.environ['RUNNER_TEMP']); SRC = TEMP/'apple-source'; OUT = TEMP/'release-output'; REF = SRC/'release/race-reference'; sys.path.insert(0, str(REF)); BUNDLE = 'com.charbej.sophias.sightwords'
+          LOG = (OUT/'race-sim.log').open('w')
+          def sh(*a, timeout=120, env=None, check=True):
+              r = subprocess.run([str(x) for x in a], capture_output=True, text=True, timeout=timeout, env=env); LOG.write('$ ' + ' '.join(map(str, a))[:300] + '\n' + (r.stdout + r.stderr)[-6000:] + '\n'); LOG.flush()
+              if check and r.returncode: raise RuntimeError(f'{a[0]} {a[1]} failed')
+              return r.stdout
+          def device(names):
+              types=json.loads(sh('xcrun','simctl','list','devicetypes','-j'))['devicetypes']
+              d=next(t for n in names for t in types if n in t['name'])
+              u=sh('xcrun','simctl','create','Sophia Build30 iPhone friend QA',d['identifier'],'com.apple.CoreSimulator.SimRuntime.iOS-27-2').strip()
+              sh('xcrun','simctl','boot',u,timeout=120)
+              return u,d['name']
+          def launch(u, **env):
+              sh('xcrun', 'simctl', 'terminate', u, BUNDLE, check=False)
+              sh('xcrun', 'simctl', 'launch', u, BUNDLE, env={**os.environ, **{'SIMCTL_CHILD_' + k: v for k, v in env.items()}})
+          def shot(u, n):
+              try: sh('xcrun', 'simctl', 'io', u, 'screenshot', '--type=jpeg', OUT/f'race-{n}.jpg', check=False, timeout=25)
+              except subprocess.TimeoutExpired: LOG.write('no picture ' + n + '\n')
+          async def race(u, tag):
+              import race_peer as ref
+              core = ref.HostCore(code='2222', race='1a2b3c4d', name='Rowan', racer='knightbay', game='knight-quest'); srv = ref.HostServer(core, bind='127.0.0.1'); await srv.start()
+              core.code = ref.encode_code('127.0.0.1', srv.port_index); qr = ref.format_qr('127.0.0.1', srv.port, core.code, '1a2b3c4d')
+              film = subprocess.Popen(['xcrun', 'simctl', 'io', u, 'recordVideo', '--codec=h264', '--force', str(OUT/f'race-{tag}.mp4')], stdout=LOG, stderr=LOG)
+              try:
+                  await asyncio.to_thread(launch, u, RACE_TEST_STEP='join', RACE_TEST_QR=qr)
+                  for _ in range(300):
+                      if core.state()['guest']: break
+                      await asyncio.sleep(.1)
+                  assert core.state()['guest'], 'the app did not join'
+                  await asyncio.sleep(2); await asyncio.to_thread(shot, u, tag + '-lobby'); await srv.start_race(5); await asyncio.sleep(1.2); await asyncio.to_thread(shot, u, tag + '-count'); n = 0
+                  for i in range(400):
+                      await asyncio.sleep(.1); s = core.state()
+                      if s['phase'] == 'running' and i % 35 == 34 and s['host']['pos'] < 4: await srv.host_step()
+                      if s['phase'] == 'running' and i % 20 == 5 and n < 6: n += 1; await asyncio.to_thread(shot, u, f'{tag}-run{n}')
+                      if s['phase'] == 'finished': break
+                  await asyncio.sleep(1.5); await asyncio.to_thread(shot, u, tag + '-finish'); s = core.state(); LOG.write(json.dumps(s) + '\n'); return s['phase'], s['winner'], s['guest']['pos']
+              finally: film.send_signal(2); film.wait(30); await srv.end()
+          def main():
+              res = {}
+              try:
+                  dd = TEMP/'race-sim-build'
+                  sh('xcodebuild', '-project', SRC/'SophiasSightWords.xcodeproj', '-scheme', 'SophiasSightWords', '-configuration', 'Debug', '-sdk', 'iphonesimulator', '-destination', 'generic/platform=iOS Simulator', '-derivedDataPath', dd, 'CODE_SIGNING_ALLOWED=NO', 'ARCHS=arm64', 'build', timeout=1500)
+                  app = next((dd/'Build/Products').glob('*/SophiasSightWords.app'))
+                  for tag, names in (('iphone', ['iPhone 17e', 'iPhone 16e', 'iPhone 17']),):
+                      u, name = device(names); sh('xcrun', 'simctl', 'bootstatus', u, '-b', timeout=400); time.sleep(20); sh('xcrun', 'simctl', 'install', u, app, timeout=300)
+                      res[tag] = [name, *asyncio.run(race(u, tag))]
+                      for step in ('entry', 'menu', 'pick', 'host', 'type'): launch(u, RACE_TEST_STEP=step); time.sleep(5); shot(u, f'{tag}-{step}')
+                      sh('xcrun', 'simctl', 'shutdown', u, check=False); sh('xcrun','simctl','delete',u,check=False)
+              except Exception: res['error'] = traceback.format_exc()[-1500:]
+              (OUT/'race-sim.json').write_text(json.dumps(res, indent=1)); print('Race screens:', {k: v for k, v in res.items() if k != 'error'}, 'stopped early' if 'error' in res else 'all played')
+              if 'error' in res or res.get('iphone',[None,None])[1] != 'finished': raise SystemExit('iPhone friend QA not completed')
+          main()
+          PY
 
       - name: Encrypt packages and diagnostics
 
@@ -274,10 +372,11 @@ jobs:
 
         with:
 
-          name: ${{ matrix.app }}-signed-release-encrypted
+          name: ${{ matrix.app }}-${{ matrix.qa }}-encrypted
 
           path: ${{ runner.temp }}/encrypted-release/*.aesgcm
 
           retention-days: 3
 
           if-no-files-found: ignore
+
