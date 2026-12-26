@@ -1,4 +1,4 @@
-name: Sophia iOS 2.2.10 build 30 Unicorn Race spacing
+name: Sophia iOS 2.2.10 build30 exact verified IPA upload
 
 on:
   workflow_dispatch:
@@ -11,11 +11,12 @@ on:
 permissions:
 
   contents: read
+  actions: read
 
 jobs:
 
   release:
-    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/claude/sophia-2210-30-20261226-solo-race'
+    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/claude/sophia-2210-30-20261226-upload-exact' && inputs.upload
 
     runs-on: xcode-27
 
@@ -105,128 +106,73 @@ jobs:
 
           "$RUNNER_TEMP/cryptoenv/bin/pip" install --quiet cryptography==50.0.1
 
-      - name: Decrypt exact release inputs
-
-        env:
-
-          IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
-
-          GH_TOKEN: ${{ github.token }}
-
-        run: |
-
-          set -euo pipefail
-
-          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
-
-          from io import BytesIO
-
-          from pathlib import Path
-
-          from zipfile import ZipFile
-
-          from urllib.request import Request,urlopen
-
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-          import hashlib,json,os
-
-          app=os.environ['APP_KEY']
-
-          repo=os.environ['GITHUB_REPOSITORY']
-
-          sha=os.environ['GITHUB_SHA']
-
-          api='https://api.github.com/repos/'+repo+'/git/trees/'+sha+'?recursive=1'
-
-          req=Request(api,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json'})
-
-          with urlopen(req,timeout=60) as response:tree=json.load(response)
-
-          assert not tree.get('truncated',False)
-
-          files={v['path']:v['sha'] for v in tree['tree'] if v['type']=='blob'}
-
-          cipher=AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
-
-          def download(name):
-
-              with urlopen('https://raw.githubusercontent.com/'+repo+'/'+sha+'/'+name,timeout=180) as response:data=response.read()
-
-              expected=hashlib.sha1(b'blob '+str(len(data)).encode()+b'\x00'+data).hexdigest()
-
-              assert expected==files[name],'Git object identity mismatch'
-
-              return data
-
-          blocks=[]
-          for index in range(6):
-              encrypted=download(f'apple-port/sophia-2210-30-20261226-solo-race/source-{index}.aesgcm')
-              assert 28<len(encrypted)<=8*1024*1024+28
-              blocks.append(cipher.decrypt(encrypted[:12],encrypted[12:],f'sophia-2210-30-20261226-solo-race|{index}'.encode()))
-          patch=b''.join(blocks)
-          assert hashlib.sha256(patch).hexdigest()=='2fbcfcc5694cff9d33c7043021bed0b308d31f7c9139885c59bdf7e306438f01'
-
-          root=Path(os.environ['RUNNER_TEMP'])/'apple-source'
-
-          root.mkdir()
-
-          with ZipFile(BytesIO(patch)) as layer:
-
-              for name in layer.namelist():assert (root/name).resolve().is_relative_to(root.resolve())
-
-              layer.extractall(root)
-
-          member_hash_file=root/'release/expected-source-hashes.json'
-          assert hashlib.sha256(member_hash_file.read_bytes()).hexdigest()=='fc13f6150bb6961648a2326de5168aba4d28ea535b46d130ea90fbc2db34ab24','Wrong 2.2.10 build 30 candidate source manifest'
-          expected=json.loads(member_hash_file.read_text())
-          actual={p.relative_to(root).as_posix() for p in root.rglob('*')
-                  if p.is_file() and p.relative_to(root).parts[0]!='release'}
-          assert set(expected)==actual,'Sophia source member set mismatch'
-
-          for name,digest in expected.items():
-
-              assert hashlib.file_digest((root/name).open('rb'),'sha256').hexdigest()==digest,'Sophia source integrity mismatch'
-
-          print(app+': source integrity verified.')
-
-          PY
-
-      - name: Verify film transitions and disposable save compatibility
+      - name: Validate and upload exact signed artifact, no rebuild
         shell: bash
+        timeout-minutes: 55
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
+          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
+          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
+          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
         run: |
           set -euo pipefail
-          python="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3"
-          test -x "$python"
-          test "$("$python" --version)" = 'Python 3.12.10'
-          "$python" "$RUNNER_TEMP/apple-source/release/run_audio_preflight.py"
-
-      - name: Sign and verify release candidate
-
-        env:
-          SOPHIA_UPLOAD: ${{ inputs.upload }}
-
-          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
-
-          APPLE_INSTALLER_P12: ${{ secrets.APPLE_INSTALLER_P12 }}
-
-          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
-
-          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
-
-          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
-
-          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
-
-        run: |
-          "$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3" "$RUNNER_TEMP/apple-source/release/build_release.py"
-
-      - name: Play the race screens on simulators
-        if: ${{ !inputs.upload && !cancelled() }}
-        continue-on-error: true
-        timeout-minutes: 45
-        run: |
-          "$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3" "$RUNNER_TEMP/apple-source/release/race_sim.py"
+          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
+          import hashlib,json,os,plistlib,subprocess,tempfile,zipfile
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          T=Path(os.environ['RUNNER_TEMP']); O=T/'release-output'
+          expected='828201f5f997fe3327149dfd684c83b5f42f03d9ced46263a69580636d84adb3'
+          receipt={'source_run':51908069806,'source_commit':'4ab7c2a3ed6441b01b2a5f4933469d8a14f76f53','device_retry_run':51911963837,'source_sha256':'cdffa2f7cfdc8443476f0be08d78be81da32aca9b72338e3026f3292e7181ec1','ipa_sha256':expected,'build':'30','version':'2.2.10','uploaded':False,'validated':False}
+          def sh(args,**kw):
+              r=subprocess.run(args,capture_output=True,text=True,check=False,**kw)
+              if r.returncode:
+                  # Never expose auth values or full Apple diagnostics.
+                  msg=(r.stdout+r.stderr)
+                  for v in ('APPLE_STORE_CONNECT_PRIVATE_KEY','APPLE_STORE_CONNECT_KEY_ID','APPLE_STORE_CONNECT_ISSUER_ID','GH_TOKEN','IPA_KEY_HEX'):
+                      secret=os.environ.get(v)
+                      if secret:msg=msg.replace(secret,'[redacted]')
+                  (O/'exact-upload-error.txt').write_text(msg[-6000:])
+                  raise RuntimeError('Upload-only command failed: '+args[0]+' '+args[1])
+              return r.stdout
+          try:
+              with tempfile.TemporaryDirectory(prefix='sophia-exact-upload-',dir=T) as td:
+                  t=Path(td); download=t/'artifact';download.mkdir()
+                  sh(['gh','run','download','51908069806','--repo','dot0m0peg-arch/ios-device-build-runner-20260929','--name','SophiasSightWords-signed-release-encrypted','--dir',str(download)],timeout=300)
+                  a=AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
+                  def decode(name):
+                      files=list(download.rglob(name+'.aesgcm'));assert len(files)==1
+                      b=files[0].read_bytes();return a.decrypt(b[:12],b[12:],None)
+                  source_receipt=json.loads(decode('receipt.json'))
+                  assert source_receipt['source_sha256']==receipt['source_sha256']
+                  assert source_receipt['bundle']=='com.charbej.sophias.sightwords' and source_receipt['version']=='2.2.10' and source_receipt['build']=='30'
+                  assert source_receipt['package_sha256']==expected and source_receipt['verified_ipa_signature'] and source_receipt['same_executable_code'] and source_receipt['archive_and_ipa_movie_hashes_verified'] and len(source_receipt['qualified_cases'])==14
+                  assert not source_receipt['uploaded']
+                  b=decode('SophiasSightWords.ipa');assert hashlib.sha256(b).hexdigest()==expected
+                  package=t/'SophiasSightWords.ipa';package.write_bytes(b)
+                  extract=t/'unzip';extract.mkdir()
+                  # ditto preserves app bundle attributes/symlinks for independent codesign verification.
+                  sh(['/usr/bin/ditto','-x','-k',str(package),str(extract)],timeout=120)
+                  app=extract/'Payload/SophiasSightWords.app';assert app.is_dir()
+                  info=plistlib.loads((app/'Info.plist').read_bytes())
+                  assert info['CFBundleIdentifier']=='com.charbej.sophias.sightwords' and info['CFBundleShortVersionString']=='2.2.10' and info['CFBundleVersion']=='30'
+                  assert hashlib.sha256((app/info['CFBundleExecutable']).read_bytes()).hexdigest()==source_receipt['ipa_binary']['sha256']
+                  sh(['/usr/bin/codesign','--verify','--deep','--strict',str(app)],timeout=180)
+                  privatekeys=t/'private_keys';privatekeys.mkdir(mode=0o700)
+                  authkey=privatekeys/('AuthKey_'+os.environ['APPLE_STORE_CONNECT_KEY_ID']+'.p8')
+                  authkey.write_text(os.environ['APPLE_STORE_CONNECT_PRIVATE_KEY']);authkey.chmod(0o600)
+                  env=dict(os.environ,API_PRIVATE_KEYS_DIR=str(privatekeys))
+                  auth=['--apiKey',os.environ['APPLE_STORE_CONNECT_KEY_ID'],'--apiIssuer',os.environ['APPLE_STORE_CONNECT_ISSUER_ID']]
+                  command=['xcrun','altool','-f',str(package),'--type','ios',*auth,'--output-format','json']
+                  sh([*command,'--validate-app'],cwd=t,env=env,timeout=1200)
+                  receipt['validated']=True
+                  (O/'exact-upload-receipt.json').write_text(json.dumps(receipt,indent=2))
+                  sh([*command,'--upload-app'],cwd=t,env=env,timeout=1200)
+                  receipt['uploaded']=True
+                  print('Exact previously signed IPA validated and uploaded. Apple processing still pending.')
+          finally:
+              (O/'exact-upload-receipt.json').write_text(json.dumps(receipt,indent=2))
+          PY
 
       - name: Encrypt packages and diagnostics
 
@@ -274,7 +220,7 @@ jobs:
 
         with:
 
-          name: ${{ matrix.app }}-signed-release-encrypted
+          name: ${{ matrix.app }}-build30-exact-upload-receipt-encrypted
 
           path: ${{ runner.temp }}/encrypted-release/*.aesgcm
 
