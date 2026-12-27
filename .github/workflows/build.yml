@@ -1,4 +1,4 @@
-name: Sophia iOS 2.2.11 build 31 solo picker simulator QA with container lookup recovery
+name: Sophia iOS 2.2.11 build 31 solo picker isolated simulator QA
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ permissions:
 jobs:
 
   release:
-    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/claude/sophia-2211-31-20261226-picker-qa-ipad-container' && !inputs.upload
+    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/codex/sophia-2211-31-isolated-simulator-qa' && !inputs.upload
 
     runs-on: xcode-27
 
@@ -31,13 +31,18 @@ jobs:
 
         include:
 
-          - {app: SophiasSightWords, platform: IOS}
+          - {app: SophiasSightWords, platform: IOS, device: iphone, orientation: portrait}
+          - {app: SophiasSightWords, platform: IOS, device: iphone, orientation: landscape}
+          - {app: SophiasSightWords, platform: IOS, device: ipad, orientation: portrait}
+          - {app: SophiasSightWords, platform: IOS, device: ipad, orientation: landscape}
 
     env:
 
       APP_KEY: ${{ matrix.app }}
 
       PLATFORM: ${{ matrix.platform }}
+      QA_DEVICE: ${{ matrix.device }}
+      QA_ORIENTATION: ${{ matrix.orientation }}
 
     steps:
 
@@ -192,13 +197,13 @@ jobs:
 
           PY
 
-      - name: Capture the solo picker on iPhone and iPad
+      - name: Capture the solo picker on one isolated device and orientation
         shell: bash
         timeout-minutes: 60
         run: |
           set -euo pipefail
           "$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3" - <<'PY'
-          """Capture the build 31 solo picker on two simulator families. Codex (worker for Command)."""
+          """Capture one build 31 QA cell on a fresh simulator, retaining all original assertions."""
           from hashlib import sha256
           import json
           import os
@@ -214,6 +219,8 @@ jobs:
           OUTPUT = TEMP / "release-output"
           BUNDLE = "com.charbej.sophias.sightwords"
           RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+          TAG = os.environ["QA_DEVICE"]
+          ORIENTATION = os.environ["QA_ORIENTATION"]
           COATS = ("marshmallow", "bubblegum", "blueberry", "lemondrop", "grapesoda", "licorice")
           MODELS = {
               "iphone": ("iPhone 17e", "iPhone 16e", "iPhone 17"),
@@ -236,7 +243,12 @@ jobs:
 
           def run(*args, timeout=120, env=None):
               command = list(map(str, args))
-              result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env)
+              try:
+                  result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env)
+              except subprocess.TimeoutExpired:
+                  log.write(f"Timed out after {timeout}s: {command!r}\n")
+                  log.flush()
+                  raise
               log.write("$ " + " ".join(command) + "\n" + (result.stdout + result.stderr)[-6000:] + "\n")
               log.flush()
               require(result.returncode == 0, f"Command failed: {command[:4]}")
@@ -287,9 +299,9 @@ jobs:
           def rotate_ipad(device):
               # Xcode 27 uses Device Hub. XCTest provides simulated physical rotation on a headless runner.
               harness = TEMP / "ipad-rotation-test"
-              harness.mkdir()
+              harness.mkdir(exist_ok=True)
               tests = harness / "RotationTests"
-              tests.mkdir()
+              tests.mkdir(exist_ok=True)
               (harness / "project.json").write_text(json.dumps({
                   "name": "IPadRotation",
                   "targets": {
@@ -359,13 +371,17 @@ jobs:
               raise TimeoutError(f"The app did not publish the {step} frame")
 
 
-          def capture(device, folder, tag, model, orientation, step, phase, coat, *, acknowledge=False, label=None):
-              state = receive(folder, step)
+          def validate_state(state, orientation, step, phase, coat):
               require(state["orientation"] == orientation and state["pick"] == coat and state["phase"] == phase,
                       f"{step} reported an unexpected state: {state}")
               require(state["opponents"].split(",") == [other for other in COATS if other != coat],
                       f"Opponent order disagrees with the pick at {step}")
               require(1 <= int(state["place"]) <= 6, f"Place out of range at {step}")
+
+
+          def capture(device, folder, tag, model, orientation, step, phase, coat, *, acknowledge=False, label=None):
+              state = receive(folder, step)
+              validate_state(state, orientation, step, phase, coat)
               label = label or step
               shot = OUTPUT / f"solo-{tag}-{orientation}-{label}.png"
               take_screenshot(device, shot, f"{tag}/{orientation}/{label}", acknowledge=acknowledge)
@@ -382,7 +398,20 @@ jobs:
               return state
 
 
-          def exercise(device, app, tag, model):
+          def prime_landscape(device, folder):
+              # Preserve the same-device portrait-to-landscape persistence check without
+              # collecting the portrait screenshots again on the landscape worker.
+              launch(device, folder, "reload", "portrait")
+              validate_state(receive(folder, "reloaded"), "portrait", "reloaded", "ready", "marshmallow")
+              launch(device, folder, "race", "portrait")
+              for step, phase, coat in STEPS:
+                  state = receive(folder, step)
+                  validate_state(state, "portrait", step, phase, coat)
+                  if step != "finish":
+                      (folder / f"{step}.captured").touch()
+
+
+          def exercise(device, app, tag, model, orientation):
               sim("install", device, app, timeout=420)
               # Installation can finish while the simulator's container service is still busy.
               for timeout in (30, 60, 120):
@@ -395,26 +424,27 @@ jobs:
                       if timeout == 120:
                           raise
               folder = container / "tmp" / "solo-picker-qa"
-              for orientation in ("portrait", "landscape"):
-                  if tag == "ipad" and orientation == "landscape":
-                      rotate_ipad(device)
-                  initial_coat = "marshmallow" if orientation == "portrait" else "grapesoda"
-                  launch(device, folder, "reload", orientation)
-                  capture(device, folder, tag, model, orientation, "reloaded", "ready", initial_coat, label="initial")
-                  launch(device, folder, "race", orientation)
-                  before = {}
-                  for step, phase, coat in STEPS:
-                      state = capture(device, folder, tag, model, orientation, step, phase, coat,
-                                      acknowledge=(step != "finish"))
-                      if step == "mid-before":
-                          before = state
-                      if step in ("mid-bubblegum", "mid-grapesoda"):
-                          for key in ("elapsedMs", "secondsLeft", "hits", "progress", "place"):
-                              require(state[key] == before[key], f"Mid-race pick changed {key} at {step}")
-                  launch(device, folder, "reload", orientation)
-                  capture(device, folder, tag, model, orientation, "reloaded", "ready", "grapesoda")
-                  launch(device, folder, "friend", orientation)
-                  capture(device, folder, tag, model, orientation, "friend", "ready", "grapesoda")
+              if orientation == "landscape":
+                  prime_landscape(device, folder)
+              if tag == "ipad" and orientation == "landscape":
+                  rotate_ipad(device)
+              initial_coat = "marshmallow" if orientation == "portrait" else "grapesoda"
+              launch(device, folder, "reload", orientation)
+              capture(device, folder, tag, model, orientation, "reloaded", "ready", initial_coat, label="initial")
+              launch(device, folder, "race", orientation)
+              before = {}
+              for step, phase, coat in STEPS:
+                  state = capture(device, folder, tag, model, orientation, step, phase, coat,
+                                  acknowledge=(step != "finish"))
+                  if step == "mid-before":
+                      before = state
+                  if step in ("mid-bubblegum", "mid-grapesoda"):
+                      for key in ("elapsedMs", "secondsLeft", "hits", "progress", "place"):
+                          require(state[key] == before[key], f"Mid-race pick changed {key} at {step}")
+              launch(device, folder, "reload", orientation)
+              capture(device, folder, tag, model, orientation, "reloaded", "ready", "grapesoda")
+              launch(device, folder, "friend", orientation)
+              capture(device, folder, tag, model, orientation, "friend", "ready", "grapesoda")
 
 
           def main():
@@ -427,27 +457,50 @@ jobs:
               require((identity["CFBundleIdentifier"], identity["CFBundleShortVersionString"], identity["CFBundleVersion"])
                       == (BUNDLE, "2.2.11", "31"), "The simulator app identity is incorrect")
               devices = json.loads(sim("list", "devicetypes", "-j"))["devicetypes"]
-              for tag, choices in MODELS.items():
-                  model = next(item for choice in choices for item in devices if choice in item["name"])
-                  device = sim("create", f"Sophia Build 31 Picker QA {tag}", model["identifier"], RUNTIME).strip()
+              choices = MODELS[TAG]
+              model = next(item for choice in choices for item in devices if choice in item["name"])
+              # A simulator IPC timeout is infrastructure failure, not an app assertion.
+              # Retry the complete cell once, on a new UDID, only for a subprocess timeout.
+              for attempt in (1, 2):
+                  device = None
                   try:
+                      device = sim("create", f"Sophia Build 31 Picker QA {TAG} {ORIENTATION} {attempt}", model["identifier"], RUNTIME).strip()
                       sim("boot", device)
                       sim("bootstatus", device, "-b", timeout=400)
-                      time.sleep(12)  # settle before install: the build 30 retry pattern (Claude (Command), Dec 26)
-                      exercise(device, app, tag, model["name"])
+                      time.sleep(12)
+                      exercise(device, app, TAG, model["name"], ORIENTATION)
+                      require(len(evidence["screens"]) == SCREENS_PER_ORIENTATION == 13, "Missing QA frames")
+                      evidence["attempts"].append({"attempt": attempt, "status": "passed"})
+                      return
+                  except subprocess.TimeoutExpired as exc:
+                      evidence["attempts"].append({"attempt": attempt, "status": "simulator_timeout", "error": str(exc),
+                                                   "captured_frames": len(evidence["screens"])})
+                      if attempt == 2:
+                          raise
+                      for shot in OUTPUT.glob(f"solo-{TAG}-{ORIENTATION}-*.png"):
+                          shot.rename(OUTPUT / ("failed-attempt-1-" + shot.name))
+                      evidence["screens"].clear()
+                      evidence.pop("ipad_rotation", None)
+                      log.write("Retrying complete cell on a newly created simulator after IPC timeout.\n")
+                      log.flush()
                   finally:
-                      for operation in ("shutdown", "delete"):
-                          cleanup = subprocess.run(["xcrun", "simctl", operation, device], capture_output=True, text=True, timeout=90)
-                          if cleanup.returncode:
-                              log.write(f"Simulator {operation}: {cleanup.stderr}\n")
-              require(len(evidence["screens"]) == len(MODELS) * 2 * SCREENS_PER_ORIENTATION == 52,
-                      "Missing QA frames")
+                      if device:
+                          for operation in ("shutdown", "delete"):
+                              try:
+                                  cleanup = subprocess.run(["xcrun", "simctl", operation, device],
+                                                           capture_output=True, text=True, timeout=90)
+                                  if cleanup.returncode:
+                                      log.write(f"Simulator {operation}: {cleanup.stderr}\n")
+                              except subprocess.TimeoutExpired:
+                                  log.write(f"Simulator {operation} timed out for {device}.\n")
+                              log.flush()
 
 
           OUTPUT.mkdir(exist_ok=True)
           evidence = {
               "version": "2.2.11", "build": "31", "debug_launch_argument": "--solo-picker-qa",
-              "visual_review_owner": "Command", "screens": [], "passed": False,
+              "visual_review_owner": "Command", "device": TAG, "orientation": ORIENTATION,
+              "screens": [], "attempts": [], "passed": False,
               "childUI_sha256": sha256((SOURCE / "App/ChildUI.swift").read_bytes()).hexdigest(),
           }
           with (OUTPUT / "solo-visual-qa.log").open("w") as log:
@@ -507,7 +560,7 @@ jobs:
 
         with:
 
-          name: ${{ matrix.app }}-solo-picker-qa-encrypted
+          name: ${{ matrix.app }}-solo-picker-qa-${{ matrix.device }}-${{ matrix.orientation }}-encrypted
 
           path: ${{ runner.temp }}/encrypted-release/*.aesgcm
 
