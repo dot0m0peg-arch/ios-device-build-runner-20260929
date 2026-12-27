@@ -1,10 +1,10 @@
-name: Sophia iOS 2.2.11 build 31 Unicorn Race picker
+name: Sophia iOS 2.2.11 build 31 solo picker simulator QA retry
 
 on:
   workflow_dispatch:
     inputs:
       upload:
-        description: 'Validate and upload this build after Command approval'
+        description: 'Must be false for simulator QA'
         type: boolean
         default: false
 
@@ -15,7 +15,7 @@ permissions:
 jobs:
 
   release:
-    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/claude/sophia-2211-31-20261226-unicorn-picker'
+    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/claude/sophia-2211-31-20261226-picker-qa-retry' && !inputs.upload
 
     runs-on: xcode-27
 
@@ -192,41 +192,171 @@ jobs:
 
           PY
 
-      - name: Verify film transitions and disposable save compatibility
+      - name: Capture the solo picker on iPhone and iPad
         shell: bash
+        timeout-minutes: 60
         run: |
           set -euo pipefail
-          python="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3"
-          test -x "$python"
-          test "$("$python" --version)" = 'Python 3.12.10'
-          "$python" "$RUNNER_TEMP/apple-source/release/run_audio_preflight.py"
+          "$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3" - <<'PY'
+          """Capture the build 31 solo picker on two simulator families. Codex (worker for Command)."""
+          from hashlib import sha256
+          import json
+          import os
+          from pathlib import Path
+          import struct
+          import subprocess
+          import time
+          import traceback
+          import plistlib
 
-      - name: Sign and verify release candidate
+          TEMP = Path(os.environ["RUNNER_TEMP"])
+          SOURCE = TEMP / "apple-source"
+          OUTPUT = TEMP / "release-output"
+          BUNDLE = "com.charbej.sophias.sightwords"
+          RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+          COATS = ("marshmallow", "bubblegum", "blueberry", "lemondrop", "grapesoda", "licorice")
+          MODELS = {
+              "iphone": ("iPhone 17e", "iPhone 16e", "iPhone 17"),
+              "ipad": ("iPad Air 11", "iPad Pro 11", "iPad (A16)", "iPad"),
+          }
+          STEPS = [
+              *((f"ready-{coat}", "ready", coat) for coat in COATS),
+              ("mid-before", "running", "licorice"),
+              ("mid-bubblegum", "running", "bubblegum"),
+              ("mid-grapesoda", "running", "grapesoda"),
+              ("finish", "finished", "grapesoda"),
+          ]
+          SCREENS_PER_ORIENTATION = len(STEPS) + 2
 
-        env:
-          SOPHIA_UPLOAD: ${{ inputs.upload }}
 
-          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
 
-          APPLE_INSTALLER_P12: ${{ secrets.APPLE_INSTALLER_P12 }}
 
-          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
+          def run(*args, timeout=120, env=None):
+              command = list(map(str, args))
+              result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env)
+              log.write("$ " + " ".join(command) + "\n" + (result.stdout + result.stderr)[-6000:] + "\n")
+              log.flush()
+              require(result.returncode == 0, f"Command failed: {command[:4]}")
+              return result.stdout
 
-          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
 
-          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
+          def sim(*args, **options):
+              return run("xcrun", "simctl", *args, **options)
 
-          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
 
-        run: |
-          "$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3" "$RUNNER_TEMP/apple-source/release/build_release.py"
+          def launch(device, folder, mode, orientation):
+              for path in folder.iterdir() if folder.exists() else ():
+                  if path.suffix in (".json", ".captured") or path.name == "error.txt":
+                      path.unlink()
+              env = dict(os.environ)
+              env.pop("SIMCTL_CHILD_RACE_TEST_STEP", None)
+              if mode == "friend":
+                  env["SIMCTL_CHILD_RACE_TEST_STEP"] = "pick"
+              sim("launch", "--terminate-running-process", device, BUNDLE, "--solo-picker-qa", mode, orientation, env=env)
 
-      - name: Play the race screens on simulators
-        if: ${{ !inputs.upload && !cancelled() }}
-        continue-on-error: true
-        timeout-minutes: 45
-        run: |
-          "$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3" "$RUNNER_TEMP/apple-source/release/race_sim.py"
+
+          def receive(folder, step):
+              marker = folder / f"{step}.json"
+              deadline = time.monotonic() + 42
+              while time.monotonic() < deadline:
+                  error = folder / "error.txt"
+                  if error.is_file():
+                      raise RuntimeError(error.read_text())
+                  if marker.is_file():
+                      return json.loads(marker.read_text())
+                  time.sleep(0.15)
+              raise TimeoutError(f"The app did not publish the {step} frame")
+
+
+          def capture(device, folder, tag, model, orientation, step, phase, coat, *, acknowledge=False):
+              state = receive(folder, step)
+              require(state["orientation"] == orientation and state["pick"] == coat and state["phase"] == phase,
+                      f"{step} reported an unexpected state: {state}")
+              require(state["opponents"].split(",") == [other for other in COATS if other != coat],
+                      f"Opponent order disagrees with the pick at {step}")
+              require(1 <= int(state["place"]) <= 6, f"Place out of range at {step}")
+              shot = OUTPUT / f"solo-{tag}-{orientation}-{step}.png"
+              sim("io", device, "screenshot", shot, timeout=20)
+              image = shot.read_bytes()
+              require(len(image) > 10000 and image[:8] == b"\x89PNG\r\n\x1a\n", f"Invalid screenshot: {shot}")
+              width, height = struct.unpack(">II", image[16:24])
+              require((width > height) == (orientation == "landscape") and width != height,
+                      f"Unexpected screenshot orientation: {width}×{height} at {step}")
+              evidence["screens"].append({
+                  "model": model, "step": step, "file": shot.name, "sha256": sha256(image).hexdigest(),
+                  "pixels": [width, height], "race": state,
+              })
+              if acknowledge:
+                  (folder / f"{step}.captured").touch()
+              return state
+
+
+          def exercise(device, app, tag, model):
+              sim("install", device, app, timeout=420)
+              container = Path(sim("get_app_container", device, BUNDLE, "data").strip())
+              folder = container / "tmp" / "solo-picker-qa"
+              for orientation in ("portrait", "landscape"):
+                  launch(device, folder, "race", orientation)
+                  before = {}
+                  for step, phase, coat in STEPS:
+                      state = capture(device, folder, tag, model, orientation, step, phase, coat,
+                                      acknowledge=(step != "finish"))
+                      if step == "mid-before":
+                          before = state
+                      if step in ("mid-bubblegum", "mid-grapesoda"):
+                          for key in ("elapsedMs", "secondsLeft", "hits", "progress", "place"):
+                              require(state[key] == before[key], f"Mid-race pick changed {key} at {step}")
+                  launch(device, folder, "reload", orientation)
+                  capture(device, folder, tag, model, orientation, "reloaded", "ready", "grapesoda")
+                  launch(device, folder, "friend", orientation)
+                  capture(device, folder, tag, model, orientation, "friend", "ready", "grapesoda")
+
+
+          def main():
+              derived = TEMP / "solo-picker-sim-build"
+              run("xcodebuild", "-project", SOURCE / "SophiasSightWords.xcodeproj", "-scheme", "SophiasSightWords",
+                  "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "generic/platform=iOS Simulator",
+                  "-derivedDataPath", derived, "CODE_SIGNING_ALLOWED=NO", "ARCHS=arm64", "build", timeout=1500)
+              app = derived / "Build/Products/Debug-iphonesimulator/SophiasSightWords.app"
+              identity = plistlib.loads((app / "Info.plist").read_bytes())
+              require((identity["CFBundleIdentifier"], identity["CFBundleShortVersionString"], identity["CFBundleVersion"])
+                      == (BUNDLE, "2.2.11", "31"), "The simulator app identity is incorrect")
+              devices = json.loads(sim("list", "devicetypes", "-j"))["devicetypes"]
+              for tag, choices in MODELS.items():
+                  model = next(item for choice in choices for item in devices if choice in item["name"])
+                  device = sim("create", f"Sophia Build 31 Picker QA {tag}", model["identifier"], RUNTIME).strip()
+                  try:
+                      sim("boot", device)
+                      sim("bootstatus", device, "-b", timeout=400)
+                      time.sleep(12)  # settle before install: the build 30 retry pattern (Claude (Command), Dec 26)
+                      exercise(device, app, tag, model["name"])
+                  finally:
+                      for operation in ("shutdown", "delete"):
+                          cleanup = subprocess.run(["xcrun", "simctl", operation, device], capture_output=True, text=True, timeout=90)
+                          if cleanup.returncode:
+                              log.write(f"Simulator {operation}: {cleanup.stderr}\n")
+              require(len(evidence["screens"]) == len(MODELS) * 2 * SCREENS_PER_ORIENTATION, "Missing QA frames")
+
+
+          OUTPUT.mkdir(exist_ok=True)
+          evidence = {
+              "version": "2.2.11", "build": "31", "debug_launch_argument": "--solo-picker-qa",
+              "visual_review_owner": "Command", "screens": [], "passed": False,
+              "childUI_sha256": sha256((SOURCE / "App/ChildUI.swift").read_bytes()).hexdigest(),
+          }
+          with (OUTPUT / "solo-visual-qa.log").open("w") as log:
+              try:
+                  main()
+                  evidence["passed"] = True
+              except Exception:
+                  evidence["error"] = traceback.format_exc()
+                  raise
+              finally:
+                  (OUTPUT / "solo-visual-qa.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+          PY
 
       - name: Encrypt packages and diagnostics
 
@@ -274,7 +404,7 @@ jobs:
 
         with:
 
-          name: ${{ matrix.app }}-signed-release-encrypted
+          name: ${{ matrix.app }}-solo-picker-qa-encrypted
 
           path: ${{ runner.temp }}/encrypted-release/*.aesgcm
 
