@@ -6,6 +6,14 @@ on:
         description: Space-separated app keys
         required: true
         type: string
+      simulators:
+        description: Exercise the simulators
+        type: boolean
+        default: true
+      tested_run:
+        description: Run ID with simulator tests
+        type: string
+        default: ''
       upload:
         description: Validate and upload
         type: boolean
@@ -13,7 +21,7 @@ on:
 permissions:
   contents: read
 env:
-  PINS: '{"StretchyRat":"4ad93adcecab353b1f7754f7f5258522e57dbb1783702d8ce173555ef4ae9229","PetRat":"c4f1dacdbdb23f9d97e90a17f68f52c80e1048349d366ad7b29df0f645006b88","TreeFrog":"1002ac64363a7ce81be2c7ed0de56a90437859f1fe9ad6fecebb2543d6705b86","StretchyMantis":"0ea5ce7201b86ff0bef1d70a4bc49a0526ef3d999929b22f6c4cd8a5974cba08","StretchySnake":"be5e43fb08dfe4d32b9153d1ab523c98b85202bda3ad6181d8e69972c40c5968","StretchyFrog":"7901ae38f0a7d325e4cb18337d43ab60e4780d4ccc43282bcc71220f1927bf7e","PetMantis":"033c8ab130c4e4204c567b407b96bc22121946a233cbf9a03e3035d5ab88e165"}'
+  PINS: '{"PetMantis":"33e27f86c96e66ff085c563703480273cb3b33f9a3bbed0c7186e28cccbafd38"}'
 jobs:
   select:
     if: github.ref == 'refs/heads/pets-ios-20261228'
@@ -24,9 +32,13 @@ jobs:
       - id: select
         env:
           REQUEST: ${{ inputs.apps }}
+          NEEDS_TESTED_RUN: ${{ inputs.upload && !inputs.simulators }}
+          TESTED_RUN: ${{ inputs.tested_run }}
         run: |
           python3 - <<'PY'
-          import json, os
+          import json, os, re
+          if os.environ['NEEDS_TESTED_RUN'] == 'true' and not re.fullmatch(r'[1-9][0-9]*', os.environ['TESTED_RUN']):
+              raise ValueError('Upload needs a tested run')
           keys = list(dict.fromkeys(os.environ['REQUEST'].split()))
           pins = json.loads(os.environ['PINS'])
           if not keys or not set(keys) <= pins.keys():
@@ -114,6 +126,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/source"
           xcodegen generate --spec project.yml
+          if [[ "${{ inputs.simulators }}" != true ]]; then exit 0; fi
           python - <<'PY'
           import json, os, subprocess
           from pathlib import Path
@@ -165,7 +178,7 @@ jobs:
           if failures: raise RuntimeError(failures)
           PY
       - name: Encrypt screenshots
-        if: always()
+        if: always() && inputs.simulators
         env:
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
         run: |
@@ -181,7 +194,7 @@ jobs:
               (root/'encrypted'/(path.name+'.aesgcm')).write_bytes(nonce+cipher.encrypt(nonce,path.read_bytes(),None))
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
+        if: always() && inputs.simulators
         with:
           name: pets-${{ matrix.app }}-screens-encrypted
           path: ${{ runner.temp }}/encrypted/*.aesgcm
@@ -189,6 +202,8 @@ jobs:
           if-no-files-found: error
       - name: Archive, sign, export and verify
         env:
+          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
+          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
           APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
           APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
           APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
@@ -198,6 +213,12 @@ jobs:
           cd "$RUNNER_TEMP/source"
           python - <<'PY'
           import hashlib, json, os, plistlib, subprocess, tempfile, zipfile
+          import base64, re, secrets, shlex, time
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import ec, utils
           from pathlib import Path
           root = Path(os.environ['RUNNER_TEMP'])
           key = os.environ['APP_KEY']
@@ -207,8 +228,59 @@ jobs:
           archive = root/(key+'.xcarchive')
           export = root/'export'
           options = root/'options.plist'
-          options.write_bytes(plistlib.dumps(dict(method='app-store-connect',destination='export',
-                              signingStyle='automatic',teamID=team,manageAppVersionAndBuildNumber=False)))
+          bundle = app['bundle']
+          name = f'AppleStore-{key}-IOS-20261228'
+          def security(*args):
+              result = subprocess.run(['security', *args], capture_output=True)
+              if result.returncode:
+                  raise RuntimeError('security failed: ' + args[0])
+              return result.stdout
+
+          def b64url(data):
+              return base64.urlsafe_b64encode(data).rstrip(b'=')
+
+          def store_profile(kid, issuer, pem):
+              now = int(time.time())
+              header = dict(alg='ES256', kid=kid, typ='JWT')
+              claims = dict(iss=issuer, iat=now, exp=now+900, aud='appstoreconnect-v1')
+              message = b'.'.join(b64url(json.dumps(part).encode()) for part in (header, claims))
+              signer = serialization.load_pem_private_key(pem.read_bytes(), password=None)
+              r, s = utils.decode_dss_signature(signer.sign(message, ec.ECDSA(hashes.SHA256())))
+              token = (message+b'.'+b64url(r.to_bytes(32,'big')+s.to_bytes(32,'big'))).decode()
+
+              def api(path, body=None):
+                  request = Request('https://api.appstoreconnect.apple.com/v1/'+path,
+                                    data=json.dumps(body).encode() if body else None,
+                                    headers={'Authorization':'Bearer '+token, 'Content-Type':'application/json'})
+                  try:
+                      with urlopen(request) as response:
+                          return json.load(response)['data']
+                  except HTTPError as error:
+                      print(error.code)
+                      try:
+                          for item in json.load(error).get('errors', []):
+                              print(item.get('title',''), item.get('detail',''))
+                      except (ValueError, AttributeError, TypeError):
+                          pass
+                      raise SystemExit(1) from None
+
+              ids = api('bundleIds?'+urlencode({'filter[identifier]':bundle, 'limit':20}))
+              match = next((row for row in ids if row['attributes']['identifier'] == bundle), None)
+              if match is None:
+                  raise ValueError('Bundle ID not registered')
+              profiles = api('profiles?'+urlencode({'filter[name]':name, 'limit':20}))
+              for row in profiles:
+                  attrs = row['attributes']
+                  if (attrs['name'] == name and attrs['profileType'] == 'IOS_APP_STORE'
+                          and attrs['profileState'] == 'ACTIVE'):
+                      return attrs
+              return api('profiles', {'data':{
+                  'type':'profiles', 'attributes':{'name':name, 'profileType':'IOS_APP_STORE'},
+                  'relationships':{
+                      'bundleId':{'data':{'type':'bundleIds','id':match['id']}},
+                      'certificates':{'data':[{'type':'certificates','id':'6XAGD897CF'}]}
+                  }
+              }})['attributes']
           def check(info, html):
               expected = {'CFBundleIdentifier':app['bundle'],'CFBundleShortVersionString':app['version'],
                           'CFBundleVersion':app['build'],'DTSDKName':'iphoneos27.2'}
@@ -225,19 +297,56 @@ jobs:
               pem = keys/('AuthKey_'+kid+'.p8')
               pem.write_text(os.environ.pop('APPLE_STORE_CONNECT_PRIVATE_KEY'))
               pem.chmod(0o600)
-              auth = ['-allowProvisioningUpdates','-authenticationKeyPath',pem,
-                      '-authenticationKeyID',kid,'-authenticationKeyIssuerID',issuer]
-              subprocess.check_call(['xcodebuild','-project','Pets.xcodeproj','-scheme',key,
-                                     '-configuration','Release','-destination','generic/platform=iOS',
-                                     '-archivePath',archive,*auth,'archive'])
-              product = archive/'Products'/'Applications'/(key+'.app')
-              subprocess.check_call(['codesign','--verify','--deep','--strict',product])
-              check(plistlib.loads((product/'Info.plist').read_bytes()),(product/'www/index.html').read_bytes())
-              subprocess.check_call(['xcodebuild','-exportArchive','-archivePath',archive,
-                                     '-exportPath',export,'-exportOptionsPlist',options,*auth])
+              p12 = Path(temp)/'distribution.p12'
+              password = os.environ.pop('APPLE_SIGNING_P12_PASSWORD')
+              p12.write_bytes(base64.b64decode(os.environ.pop('APPLE_DISTRIBUTION_P12'), validate=True))
+              p12.chmod(0o600)
+              chain = str(Path(temp)/'release.keychain-db')
+              secret = secrets.token_urlsafe(40)
+              try:
+                  security('create-keychain','-p',secret,chain)
+                  security('set-keychain-settings','-lut','21600',chain)
+                  security('unlock-keychain','-p',secret,chain)
+                  security('import',p12,'-k',chain,'-P',password,'-T','/usr/bin/codesign','-T','/usr/bin/security')
+                  security('set-key-partition-list','-S','apple-tool:,apple:,codesign:','-s','-k',secret,chain)
+                  existing = shlex.split(security('list-keychains','-d','user').decode())
+                  security('list-keychains','-d','user','-s',chain,*(x for x in existing if x != chain))
+                  identities = security('find-identity','-v','-p','codesigning',chain).decode()
+                  sha1, = re.findall(r'(?m)^\s*\d+\)\s+([A-Fa-f0-9]{40})\b', identities)
+                  profile = store_profile(kid, issuer, pem)
+                  content = base64.b64decode(profile['profileContent'])
+                  for folder in ('MobileDevice', 'Developer/Xcode/UserData'):
+                      directory = Path.home()/'Library'/folder/'Provisioning Profiles'
+                      directory.mkdir(parents=True, exist_ok=True)
+                      (directory/(profile['uuid']+'.mobileprovision')).write_bytes(content)
+                  spec = json.loads(Path('project.yml').read_bytes())
+                  spec['targets'][key]['settings']['base'].update(
+                      CODE_SIGN_STYLE='Manual', CODE_SIGN_IDENTITY=sha1,
+                      PROVISIONING_PROFILE_SPECIFIER=name, DEVELOPMENT_TEAM=team)
+                  Path('project-release.yml').write_text(json.dumps(spec))
+                  subprocess.check_call(['xcodegen','generate','--spec','project-release.yml'])
+                  options.write_bytes(plistlib.dumps(dict(method='app-store-connect',destination='export',
+                                      signingStyle='manual',teamID=team,signingCertificate=sha1,
+                                      provisioningProfiles={bundle:name},manageAppVersionAndBuildNumber=False)))
+                  subprocess.check_call(['xcodebuild','-project','Pets.xcodeproj','-scheme',key,
+                                         '-configuration','Release','-destination','generic/platform=iOS',
+                                         '-archivePath',archive,'archive'])
+                  product = archive/'Products'/'Applications'/(key+'.app')
+                  subprocess.check_call(['codesign','--verify','--deep','--strict',product])
+                  check(plistlib.loads((product/'Info.plist').read_bytes()),(product/'www/index.html').read_bytes())
+                  subprocess.check_call(['xcodebuild','-exportArchive','-archivePath',archive,
+                                         '-exportPath',export,'-exportOptionsPlist',options])
+              finally:
+                  if Path(chain).exists():
+                      security('delete-keychain',chain)
               package, = export.glob('*.ipa')
               with zipfile.ZipFile(package) as z:
                   prefix = f'Payload/{key}.app/'
+                  embedded = Path(temp)/'embedded.mobileprovision'
+                  embedded.write_bytes(z.read(prefix+'embedded.mobileprovision'))
+                  signed = plistlib.loads(security('cms','-D','-i',embedded))
+                  if signed['UUID'] != profile['uuid'] or signed['Entitlements']['get-task-allow']:
+                      raise ValueError('Unexpected embedded profile or debugging enabled')
                   if [n for n in z.namelist() if n.startswith(prefix+'www/') and not n.endswith('/')] != [prefix+'www/index.html']:
                       raise ValueError('Web content')
                   check(plistlib.loads(z.read(prefix+'Info.plist')),z.read(prefix+'www/index.html'))
