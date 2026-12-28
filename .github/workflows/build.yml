@@ -1,6 +1,12 @@
-name: Sophia stable SDK 27.2 reward regression and signed build 16 (harness v2)
+name: Sophia iOS 2.2.12 build 32 solo picker isolated simulator QA
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: 'Must be false for simulator QA'
+        type: boolean
+        default: false
 
 permissions:
 
@@ -9,63 +15,86 @@ permissions:
 jobs:
 
   release:
-    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/codex/sophia-reward16-v2-20261119'
+    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/claude/sophia-2212-32-20261227-fable-qa' && !inputs.upload
 
     runs-on: xcode-27
 
-    timeout-minutes: 45
+    timeout-minutes: 230
 
     strategy:
 
       fail-fast: false
 
-      max-parallel: 2
+      max-parallel: 4
 
       matrix:
 
         include:
 
-          - {app: SophiasSightWords, platform: IOS}
+          - {app: SophiasSightWords, platform: IOS, device: iphone, orientation: portrait}
+          - {app: SophiasSightWords, platform: IOS, device: iphone, orientation: landscape}
+          - {app: SophiasSightWords, platform: IOS, device: ipad, orientation: portrait}
+          - {app: SophiasSightWords, platform: IOS, device: ipad, orientation: landscape}
 
     env:
 
       APP_KEY: ${{ matrix.app }}
 
       PLATFORM: ${{ matrix.platform }}
+      QA_DEVICE: ${{ matrix.device }}
+      QA_ORIENTATION: ${{ matrix.orientation }}
 
     steps:
 
-      - name: Select stable Xcode 27 and iPhoneOS SDK 27
+      - name: Assert exact SDK 27 toolchain
         shell: bash
+        env:
+          RUN_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          chosen=''
-          for app in /Applications/Xcode_27.2.app; do
-            developer="$app/Contents/Developer"
-            [[ -x "$developer/usr/bin/xcodebuild" ]] || continue
-            if ! info="$(DEVELOPER_DIR="$developer" xcodebuild -version)"; then continue; fi
-            version="$(printf '%s\n' "$info" | awk '/^Xcode / {print $2}')"
-            build="$(printf '%s\n' "$info" | awk '/^Build version / {print $3}')"
-            if ! sdk="$(DEVELOPER_DIR="$developer" xcrun --sdk iphoneos --show-sdk-version)"; then continue; fi
-            case "$version|$build|$sdk" in
-              '27.2|27B52|27.2') ;;
-              *) continue ;;
-            esac
-            chosen="$developer"
-            break
-          done
-          if [[ -z "$chosen" ]]; then
-            echo 'The runner has no allowlisted stable Xcode 27 / iPhoneOS 27 toolchain.' >&2
-            exit 1
-          fi
-          {
-            printf 'DEVELOPER_DIR=%s\n' "$chosen"
-            printf 'SOPHIA_RELEASE_XCODE_VERSION=%s\n' "$version"
-            printf 'SOPHIA_RELEASE_XCODE_BUILD=%s\n' "$build"
-            printf 'SOPHIA_RELEASE_IPHONE_SDK=%s\n' "$sdk"
-          } >> "$GITHUB_ENV"
-          printf 'Selected stable Xcode %s (%s) with iPhoneOS SDK %s.\n' "$version" "$build" "$sdk"
+          test "$RUN_REPOSITORY" = dot0m0peg-arch/ios-device-build-runner-20260929
+          python3 - <<'PY'
+          import datetime, json, os, pathlib, re, subprocess
 
+          pin = json.loads('{"developer_dir": "/Applications/Xcode_27.2.app/Contents/Developer", "iphoneos_sdk": "27.2", "iphonesimulator_sdk": "27.2", "minimum_upload_sdk_major": 27, "policy": "Exact stable allowlist; missing or mismatched tools fail without fallback.", "runner_label": "xcode-27", "schema_version": 1, "xcode_build": "27B52", "xcode_version": "27.2"}')
+          developer = pathlib.Path(pin['developer_dir'])
+          if not (developer / 'usr/bin/xcodebuild').is_file():
+              raise SystemExit('Required stable Xcode is absent; no fallback is permitted.')
+          env = dict(os.environ, DEVELOPER_DIR=str(developer))
+          def read(command):
+              return subprocess.run(command, env=env, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+          info = read([str(developer / 'usr/bin/xcodebuild'), '-version'])
+          version = re.search(r'^Xcode (\S+)$', info, re.M)
+          build = re.search(r'^Build version (\S+)$', info, re.M)
+          device = read(['/usr/bin/xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
+          simulator = read(['/usr/bin/xcrun', '--sdk', 'iphonesimulator', '--show-sdk-version'])
+          observed = (version.group(1) if version else None, build.group(1) if build else None, device, simulator)
+          expected = (pin['xcode_version'], pin['xcode_build'], pin['iphoneos_sdk'], pin['iphonesimulator_sdk'])
+          if observed != expected:
+              raise SystemExit(f'SDK allowlist mismatch: observed {observed}, expected {expected}.')
+          if int(device.split('.')[0]) < pin['minimum_upload_sdk_major'] or int(simulator.split('.')[0]) < pin['minimum_upload_sdk_major']:
+              raise SystemExit('SDK below the iOS 27 floor.')
+          for sdk, platform in (('iphoneos', 'iPhoneOS'), ('iphonesimulator', 'iPhoneSimulator')):
+              sdk_path = pathlib.Path(read(['/usr/bin/xcrun', '--sdk', sdk, '--show-sdk-path'])).resolve(strict=True)
+              sdk_root = developer / 'Platforms' / (platform + '.platform') / 'Developer/SDKs'
+              if not sdk_path.is_dir() or not sdk_path.is_relative_to(sdk_root.resolve(strict=True)) or not sdk_path.is_relative_to(developer.resolve(strict=True)):
+                  raise SystemExit(f'{sdk} resolves outside its pinned platform: {sdk_path}.')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              output.write('DEVELOPER_DIR=' + str(developer) + '\n')
+          receipt = dict(by='Claude (Command lane SIGHT-WORDS), Sophia 2.2.12 (32)', scope='toolchain_selection_only',
+                         observed_at_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                         xcode_version=observed[0], xcode_build=observed[1], iphoneos_sdk=device, iphonesimulator_sdk=simulator,
+                         developer_dir=str(developer), image_version=os.environ.get('ImageVersion'),
+                         workflow_commit=os.environ.get('GITHUB_SHA'), native_acceptance='run_audio_preflight.py')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as fh:
+              fh.write(f'SOPHIA_RELEASE_XCODE_VERSION={observed[0]}\nSOPHIA_RELEASE_XCODE_BUILD={observed[1]}\nSOPHIA_RELEASE_IPHONE_SDK={observed[2]}\n')
+          output_dir = pathlib.Path(os.environ['RUNNER_TEMP']) / 'release-output'
+          output_dir.mkdir()
+          path = output_dir / 'sdk27-toolchain.json'
+          with path.open('x', encoding='utf-8') as output:
+              json.dump(receipt, output, indent=2)
+          print(f'Selected Xcode {observed[0]} ({observed[1]}), iPhoneOS {device}, iPhoneSimulator {simulator}.')
+          PY
       - name: Prepare trusted build tools
 
         run: |
@@ -75,7 +104,7 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-          brew install xcodegen
+          command -v xcodegen || brew install xcodegen
 
           python3 -m venv "$RUNNER_TEMP/cryptoenv"
 
@@ -135,9 +164,13 @@ jobs:
 
               return data
 
-          encrypted=download('apple-port/sophia-store-sdk27-reward16-v2/source.aesgcm')
-
-          patch=cipher.decrypt(encrypted[:12],encrypted[12:],b'sophia-store-sdk27-reward16-v2-20261119')
+          blocks=[]
+          for index in range(6):
+              encrypted=download(f'apple-port/sophia-2212-32-20261227-fable/source-{index}.aesgcm')
+              assert 28<len(encrypted)<=8*1024*1024+28
+              blocks.append(cipher.decrypt(encrypted[:12],encrypted[12:],f'sophia-2212-32-20261227-fable|{index}'.encode()))
+          patch=b''.join(blocks)
+          assert hashlib.sha256(patch).hexdigest()=='d30561b1195cbaaa9f42e78a50fc42cd0e54f4811cbe0c0f9a66726272bd826a'
 
           root=Path(os.environ['RUNNER_TEMP'])/'apple-source'
 
@@ -149,7 +182,12 @@ jobs:
 
               layer.extractall(root)
 
-          expected=json.loads((root/'release/expected-source-hashes.json').read_text())
+          member_hash_file=root/'release/expected-source-hashes.json'
+          assert hashlib.sha256(member_hash_file.read_bytes()).hexdigest()=='27bcb08abd77b8ea4f219ba0da2dca58add25570584f141cec0f45d07be10ae5','Wrong 2.2.12 build 32 candidate source manifest'
+          expected=json.loads(member_hash_file.read_text())
+          actual={p.relative_to(root).as_posix() for p in root.rglob('*')
+                  if p.is_file() and p.relative_to(root).parts[0]!='release'}
+          assert set(expected)==actual,'Sophia source member set mismatch'
 
           for name,digest in expected.items():
 
@@ -159,32 +197,344 @@ jobs:
 
           PY
 
-      - name: Verify reward flow in Light and Dark appearance on a native iPhone simulator
+      - name: Capture the solo picker on one isolated device and orientation
         shell: bash
+        timeout-minutes: 60
         run: |
           set -euo pipefail
-          python="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3"
-          test -x "$python"
-          test "$("$python" --version)" = 'Python 3.12.10'
-          "$python" "$RUNNER_TEMP/apple-source/release/run_reward_regression.py"
+          "$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3" - <<'PY'
+          """Capture one build 31 QA cell on a fresh simulator, retaining all original assertions."""
+          from hashlib import sha256
+          import json
+          import os
+          from pathlib import Path
+          import struct
+          import subprocess
+          import time
+          import traceback
+          import plistlib
+          import signal
 
-      - name: Sign validate and upload release candidate
+          TEMP = Path(os.environ["RUNNER_TEMP"])
+          SOURCE = TEMP / "apple-source"
+          OUTPUT = TEMP / "release-output"
+          BUNDLE = "com.charbej.sophias.sightwords"
+          RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+          TAG = os.environ["QA_DEVICE"]
+          ORIENTATION = os.environ["QA_ORIENTATION"]
+          COATS = ("marshmallow", "bubblegum", "blueberry", "lemondrop", "grapesoda", "licorice")
+          MODELS = {
+              "iphone": ("iPhone 17e", "iPhone 16e", "iPhone 17"),
+              "ipad": ("iPad Air 11", "iPad Pro 11", "iPad (A16)", "iPad"),
+          }
+          STEPS = [
+              *((f"ready-{coat}", "ready", coat) for coat in COATS),
+              ("mid-before", "running", "licorice"),
+              ("mid-bubblegum", "running", "bubblegum"),
+              ("mid-grapesoda", "running", "grapesoda"),
+              ("finish", "finished", "grapesoda"),
+          ]
+          SCREENS_PER_ORIENTATION = len(STEPS) + 8
 
-        env:
 
-          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
 
-          APPLE_INSTALLER_P12: ${{ secrets.APPLE_INSTALLER_P12 }}
 
-          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
+          def run(*args, timeout=120, env=None):
+              command = list(map(str, args))
+              try:
+                  result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, env=env)
+              except subprocess.TimeoutExpired:
+                  log.write(f"Timed out after {timeout}s: {command!r}\n")
+                  log.flush()
+                  raise
+              log.write("$ " + " ".join(command) + "\n" + (result.stdout + result.stderr)[-6000:] + "\n")
+              log.flush()
+              require(result.returncode == 0, f"Command failed: {command[:4]}")
+              return result.stdout
 
-          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
 
-          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
+          def sim(*args, **options):
+              return run("xcrun", "simctl", *args, **options)
 
-          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
 
-        run: python3 "$RUNNER_TEMP/apple-source/release/build_release.py"
+          def take_screenshot(device, destination, label, *, acknowledge=False):
+              # Marker-driven frames wait 30 seconds for our acknowledgment.
+              # The display probe and stable app frames can tolerate longer display I/O stalls.
+              timeouts = (12, 12) if acknowledge else (25, 50, 75)
+              for attempt, timeout in enumerate(timeouts, start=1):
+                  try:
+                      sim("io", device, "screenshot", destination, timeout=timeout)
+                      return
+                  except subprocess.TimeoutExpired:
+                      log.write(f"Screenshot timed out after {timeout}s at {label} "
+                                f"(attempt {attempt}/{len(timeouts)}).\n")
+                      log.flush()
+                      destination.unlink(missing_ok=True)
+                      if attempt == len(timeouts):
+                          raise
+
+
+          def screenshot_dimensions(image):
+              require(len(image) > 10000 and image[:8] == b"\x89PNG\r\n\x1a\n", "Invalid simulator screenshot")
+              return struct.unpack(">II", image[16:24])
+
+
+          def log_legacy_simulator_preferences(device, phase):
+              # Read the pinned runner's actual per-device entries and report orientation keys only.
+              result = subprocess.run(["defaults", "export", "com.apple.iphonesimulator", "-"],
+                                      capture_output=True, timeout=20)
+              if result.returncode:
+                  log.write(f"{phase}: legacy Simulator preferences unavailable.\n")
+                  return
+              preferences = plistlib.loads(result.stdout)
+              devices = preferences.get("DevicePreferences", {})
+              entry = devices.get(device, {}) if isinstance(devices, dict) else {}
+              rotation = {key: value for key, value in entry.items()
+                          if any(term in key.lower() for term in ("orient", "rotat", "angle"))}
+              log.write(f"{phase}: legacy Simulator orientation preferences for {device}: {rotation!r}\n")
+
+
+          def rotate_ipad(device):
+              # Xcode 27 uses Device Hub. XCTest provides simulated physical rotation on a headless runner.
+              harness = TEMP / "ipad-rotation-test"
+              harness.mkdir(exist_ok=True)
+              tests = harness / "RotationTests"
+              tests.mkdir(exist_ok=True)
+              (harness / "project.json").write_text(json.dumps({
+                  "name": "IPadRotation",
+                  "targets": {
+                      "RotationTests": {
+                          "type": "bundle.ui-testing", "platform": "iOS", "deploymentTarget": "16.0",
+                          "sources": ["RotationTests"],
+                          "settings": {"base": {"GENERATE_INFOPLIST_FILE": "YES",
+                                                "PRODUCT_BUNDLE_IDENTIFIER": "com.charbej.qa.ipadrotation",
+                                                "TARGETED_DEVICE_FAMILY": "2", "SWIFT_VERSION": "5.0"}},
+                      },
+                  },
+                  "schemes": {"IPadRotation": {"build": {"targets": {"RotationTests": ["test"]}},
+                                              "test": {"targets": ["RotationTests"]}}},
+              }), encoding="utf-8")
+              (tests / "RotationTests.swift").write_text('''import XCTest
+
+          final class RotationTests: XCTestCase {
+              func testRotateIPad() {
+                  XCUIDevice.shared.press(.home)
+                  XCUIDevice.shared.orientation = .landscapeRight
+                  let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+                  let landscape = NSPredicate { _, _ in
+                      let frame = springboard.frame
+                      return frame.width > frame.height
+                  }
+                  let rotated = XCTNSPredicateExpectation(predicate: landscape, object: nil)
+                  XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 12), .completed)
+              }
+          }
+          ''', encoding="utf-8")
+              log_legacy_simulator_preferences(device, "before XCTest rotation")
+              run("xcodegen", "generate", "--spec", harness / "project.json", "--project", harness)
+              run("xcodebuild", "test", "-project", harness / "IPadRotation.xcodeproj",
+                  "-scheme", "IPadRotation", "-destination", f"platform=iOS Simulator,id={device}",
+                  "-derivedDataPath", harness / "DerivedData", "-parallel-testing-enabled", "NO",
+                  "CODE_SIGNING_ALLOWED=NO", timeout=420)
+              log_legacy_simulator_preferences(device, "after XCTest rotation")
+              probe = harness / "ipad-rotation-probe.png"
+              time.sleep(2)  # let the simulator display settle after the XCTest runner exits
+              take_screenshot(device, probe, "ipad/landscape/prelaunch-display")
+              width, height = screenshot_dimensions(probe.read_bytes())
+              require(width > height, f"iPad display did not stay landscape after XCTest: {width}×{height}")
+              evidence["ipad_rotation"] = {"method": "XCUIDevice.shared.orientation", "pixels": [width, height]}
+
+
+          def launch(device, folder, mode, orientation):
+              for path in folder.iterdir() if folder.exists() else ():
+                  if path.suffix in (".json", ".captured") or path.name == "error.txt":
+                      path.unlink()
+              env = dict(os.environ)
+              env.pop("SIMCTL_CHILD_RACE_TEST_STEP", None)
+              if mode == "friend":
+                  env["SIMCTL_CHILD_RACE_TEST_STEP"] = "pick"
+              sim("launch", "--terminate-running-process", device, BUNDLE, "--solo-picker-qa", mode, orientation, env=env)
+
+
+          def receive(folder, step):
+              marker = folder / f"{step}.json"
+              deadline = time.monotonic() + 60
+              while time.monotonic() < deadline:
+                  error = folder / "error.txt"
+                  if error.is_file():
+                      raise RuntimeError(error.read_text())
+                  if marker.is_file():
+                      return json.loads(marker.read_text())
+                  time.sleep(0.15)
+              raise TimeoutError(f"The app did not publish the {step} frame")
+
+
+          def validate_state(state, orientation, step, phase, coat):
+              require(state["orientation"] == orientation and state["pick"] == coat and state["phase"] == phase,
+                      f"{step} reported an unexpected state: {state}")
+              require(state["opponents"].split(",") == [other for other in COATS if other != coat],
+                      f"Opponent order disagrees with the pick at {step}")
+              require(1 <= int(state["place"]) <= 6, f"Place out of range at {step}")
+
+
+          def capture(device, folder, tag, model, orientation, step, phase, coat, *, acknowledge=False, label=None):
+              state = receive(folder, step)
+              validate_state(state, orientation, step, phase, coat)
+              label = label or step
+              shot = OUTPUT / f"solo-{tag}-{orientation}-{label}.png"
+              take_screenshot(device, shot, f"{tag}/{orientation}/{label}", acknowledge=acknowledge)
+              image = shot.read_bytes()
+              width, height = screenshot_dimensions(image)
+              require((width > height) == (orientation == "landscape") and width != height,
+                      f"Unexpected screenshot orientation: {width}×{height} at {step}")
+              evidence["screens"].append({
+                  "model": model, "step": label, "file": shot.name, "sha256": sha256(image).hexdigest(),
+                  "pixels": [width, height], "race": state,
+              })
+              if acknowledge:
+                  (folder / f"{step}.captured").touch()
+              return state
+
+
+          def prime_landscape(device, folder):
+              # Preserve the same-device portrait-to-landscape persistence check without
+              # collecting the portrait screenshots again on the landscape worker.
+              launch(device, folder, "reload", "portrait")
+              validate_state(receive(folder, "reloaded"), "portrait", "reloaded", "ready", "marshmallow")
+              launch(device, folder, "race", "portrait")
+              for step, phase, coat in STEPS:
+                  state = receive(folder, step)
+                  validate_state(state, "portrait", step, phase, coat)
+                  if step != "finish":
+                      (folder / f"{step}.captured").touch()
+
+
+          def exercise(device, app, tag, model, orientation):
+              sim("install", device, app, timeout=420)
+              # Installation can finish while the simulator's container service is still busy.
+              for timeout in (30, 60, 120):
+                  try:
+                      container = Path(sim("get_app_container", device, BUNDLE, "data", timeout=timeout).strip())
+                      break
+                  except subprocess.TimeoutExpired:
+                      log.write(f"{tag} app-container lookup timed out after {timeout}s.\n")
+                      log.flush()
+                      if timeout == 120:
+                          raise
+              folder = container / "tmp" / "solo-picker-qa"
+              if orientation == "landscape":
+                  prime_landscape(device, folder)
+              if tag == "ipad" and orientation == "landscape":
+                  rotate_ipad(device)
+              initial_coat = "marshmallow" if orientation == "portrait" else "grapesoda"
+              launch(device, folder, "reload", orientation)
+              capture(device, folder, tag, model, orientation, "reloaded", "ready", initial_coat, label="initial")
+              launch(device, folder, "race", orientation)
+              before = {}
+              for step, phase, coat in STEPS:
+                  state = capture(device, folder, tag, model, orientation, step, phase, coat,
+                                  acknowledge=(step != "finish"))
+                  if step == "mid-before":
+                      before = state
+                  if step in ("mid-bubblegum", "mid-grapesoda"):
+                      for key in ("elapsedMs", "secondsLeft", "hits", "progress", "place"):
+                          require(state[key] == before[key], f"Mid-race pick changed {key} at {step}")
+              launch(device, folder, "reload", orientation)
+              capture(device, folder, tag, model, orientation, "reloaded", "ready", "grapesoda")
+              launch(device, folder, "friend", orientation)
+              capture(device, folder, tag, model, orientation, "friend", "ready", "grapesoda")
+              launch(device, folder, "sentence", orientation)
+              capture(device, folder, tag, model, orientation, "sentence-start", "ready", "grapesoda", acknowledge=True)
+              capture(device, folder, tag, model, orientation, "sentence-miss", "ready", "grapesoda", acknowledge=True)
+              capture(device, folder, tag, model, orientation, "sentence-done", "ready", "grapesoda")
+              # The race on the real clock, filmed, so it is judged in motion.
+              launch(device, folder, "live", orientation)
+              capture(device, folder, tag, model, orientation, "live", "ready", "grapesoda", acknowledge=False)
+              film = OUTPUT / f"solo-{tag}-{orientation}-live.mp4"
+              recorder = subprocess.Popen(["xcrun", "simctl", "io", device, "recordVideo", "--codec=h264", "--force", str(film)], stderr=subprocess.PIPE, text=True)
+              try:
+                  time.sleep(4)
+                  (folder / "live.captured").touch()
+                  receive(folder, "live-finish")
+                  time.sleep(2)
+              finally:
+                  recorder.send_signal(signal.SIGINT)
+                  try:
+                      log.write("film: " + recorder.communicate(timeout=60)[1][-600:] + "\n")
+                  except subprocess.TimeoutExpired:
+                      recorder.kill()
+              capture(device, folder, tag, model, orientation, "live-finish", "finished", "grapesoda")
+
+
+          def main():
+              derived = TEMP / "solo-picker-sim-build"
+              run("xcodebuild", "-project", SOURCE / "SophiasSightWords.xcodeproj", "-scheme", "SophiasSightWords",
+                  "-configuration", "Debug", "-sdk", "iphonesimulator", "-destination", "generic/platform=iOS Simulator",
+                  "-derivedDataPath", derived, "CODE_SIGNING_ALLOWED=NO", "ARCHS=arm64", "build", timeout=1500)
+              app = derived / "Build/Products/Debug-iphonesimulator/SophiasSightWords.app"
+              identity = plistlib.loads((app / "Info.plist").read_bytes())
+              require((identity["CFBundleIdentifier"], identity["CFBundleShortVersionString"], identity["CFBundleVersion"])
+                      == (BUNDLE, "2.2.12", "32"), "The simulator app identity is incorrect")
+              devices = json.loads(sim("list", "devicetypes", "-j"))["devicetypes"]
+              choices = MODELS[TAG]
+              model = next(item for choice in choices for item in devices if choice in item["name"])
+              # A simulator IPC timeout is infrastructure failure, not an app assertion.
+              # Retry the complete cell once, on a new UDID, only for a subprocess timeout.
+              for attempt in (1, 2):
+                  device = None
+                  try:
+                      device = sim("create", f"Sophia Build 32 Picker QA {TAG} {ORIENTATION} {attempt}", model["identifier"], RUNTIME).strip()
+                      sim("boot", device)
+                      sim("bootstatus", device, "-b", timeout=400)
+                      time.sleep(12)
+                      exercise(device, app, TAG, model["name"], ORIENTATION)
+                      require(len(evidence["screens"]) == SCREENS_PER_ORIENTATION == 18, "Missing QA frames")
+                      evidence["attempts"].append({"attempt": attempt, "status": "passed"})
+                      return
+                  except subprocess.TimeoutExpired as exc:
+                      evidence["attempts"].append({"attempt": attempt, "status": "simulator_timeout", "error": str(exc),
+                                                   "captured_frames": len(evidence["screens"])})
+                      if attempt == 2:
+                          raise
+                      for shot in OUTPUT.glob(f"solo-{TAG}-{ORIENTATION}-*.png"):
+                          shot.rename(OUTPUT / ("failed-attempt-1-" + shot.name))
+                      evidence["screens"].clear()
+                      evidence.pop("ipad_rotation", None)
+                      log.write("Retrying complete cell on a newly created simulator after IPC timeout.\n")
+                      log.flush()
+                  finally:
+                      if device:
+                          for operation in ("shutdown", "delete"):
+                              try:
+                                  cleanup = subprocess.run(["xcrun", "simctl", operation, device],
+                                                           capture_output=True, text=True, timeout=90)
+                                  if cleanup.returncode:
+                                      log.write(f"Simulator {operation}: {cleanup.stderr}\n")
+                              except subprocess.TimeoutExpired:
+                                  log.write(f"Simulator {operation} timed out for {device}.\n")
+                              log.flush()
+
+
+          OUTPUT.mkdir(exist_ok=True)
+          evidence = {
+              "version": "2.2.12", "build": "32", "debug_launch_argument": "--solo-picker-qa",
+              "visual_review_owner": "Command", "device": TAG, "orientation": ORIENTATION,
+              "screens": [], "attempts": [], "passed": False,
+              "childUI_sha256": sha256((SOURCE / "App/ChildUI.swift").read_bytes()).hexdigest(),
+          }
+          with (OUTPUT / "solo-visual-qa.log").open("w") as log:
+              try:
+                  main()
+                  evidence["passed"] = True
+              except Exception:
+                  evidence["error"] = traceback.format_exc()
+                  raise
+              finally:
+                  (OUTPUT / "solo-visual-qa.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+          PY
 
       - name: Encrypt packages and diagnostics
 
@@ -232,11 +582,10 @@ jobs:
 
         with:
 
-          name: ${{ matrix.app }}-signed-release-encrypted
+          name: ${{ matrix.app }}-solo-picker-qa-${{ matrix.device }}-${{ matrix.orientation }}-encrypted
 
           path: ${{ runner.temp }}/encrypted-release/*.aesgcm
 
           retention-days: 3
 
           if-no-files-found: ignore
-
