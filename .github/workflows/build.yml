@@ -1,152 +1,266 @@
-name: Signed My Pet Snake build 19 with iPhoneOS SDK 27
-on: workflow_dispatch
+name: Pets iOS build
+on:
+  workflow_dispatch:
+    inputs:
+      apps:
+        description: Space-separated app keys
+        required: true
+        type: string
+      upload:
+        description: Validate and upload
+        type: boolean
+        default: false
 permissions:
   contents: read
+env:
+  PINS: '{"PetMantis":"94704d4bf612dc2d309413cacdeb464e9aedcdb69a94eeab3d4d5626c1a512fe"}'
 jobs:
-  release:
-    if: github.ref == 'refs/heads/codex/snake-sdk27-build19-20261119'
+  select:
+    if: github.ref == 'refs/heads/pets-ios-20261228'
     runs-on: xcode-27
-    timeout-minutes: 35
+    outputs:
+      keys: ${{ steps.select.outputs.keys }}
+    steps:
+      - id: select
+        env:
+          REQUEST: ${{ inputs.apps }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          keys = list(dict.fromkeys(os.environ['REQUEST'].split()))
+          pins = json.loads(os.environ['PINS'])
+          if not keys or not set(keys) <= pins.keys():
+              raise ValueError('Missing or unstaged app')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('keys=' + json.dumps(keys), file=output)
+          PY
+  release:
+    needs: select
+    runs-on: xcode-27
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        include:
-          - {app: MyPetSnake, platform: IOS}
+        app: ${{ fromJSON(needs.select.outputs.keys) }}
     env:
       APP_KEY: ${{ matrix.app }}
-      PLATFORM: ${{ matrix.platform }}
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
-      - name: Select stable Xcode 27 and iPhoneOS SDK 27
-        shell: bash
+      - name: Select Xcode and prepare build environment
         run: |
           set -euo pipefail
-          chosen=''
-          for app in /Applications/Xcode_27.2.app /Applications/Xcode_27.1.app; do
-            developer="$app/Contents/Developer"
-            [[ -x "$developer/usr/bin/xcodebuild" ]] || continue
-            if ! info="$(DEVELOPER_DIR="$developer" xcodebuild -version)"; then continue; fi
-            version="$(printf '%s\n' "$info" | awk '/^Xcode / {print $2}')"
-            build="$(printf '%s\n' "$info" | awk '/^Build version / {print $3}')"
-            if ! sdk="$(DEVELOPER_DIR="$developer" xcrun --sdk iphoneos --show-sdk-version)"; then continue; fi
-            case "$version|$build|$sdk" in
-              '27.2|27B52|27.2'|'27.1|27A9275|27.1') ;;
-              *) continue ;;
-            esac
-            chosen="$developer"
-            break
-          done
-          if [[ -z "$chosen" ]]; then
-            echo 'The runner has no allowlisted stable Xcode 27 / iPhoneOS 27 toolchain.' >&2
-            exit 1
-          fi
-          {
-            printf 'DEVELOPER_DIR=%s\n' "$chosen"
-            printf 'SNAKE_RELEASE_XCODE_VERSION=%s\n' "$version"
-            printf 'SNAKE_RELEASE_XCODE_BUILD=%s\n' "$build"
-            printf 'SNAKE_RELEASE_IPHONE_SDK=%s\n' "$sdk"
-          } >> "$GITHUB_ENV"
-          printf 'Selected stable Xcode %s (%s) with iPhoneOS SDK %s.\n' "$version" "$build" "$sdk"
-
-      - name: Prepare trusted build tools
-        run: |
-          set -euo pipefail
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          brew install xcodegen
-          python3 -m venv "$RUNNER_TEMP/cryptoenv"
+          info="$(xcodebuild -version)"
+          test "$(echo "$info" | awk '/^Xcode / {print $2}')" = 27.2
+          test "$(echo "$info" | awk '/^Build version / {print $3}')" = 27B52
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 27.2
+          test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = 27.2
+          command -v xcodegen || brew install xcodegen
+          command -v python3.12 || brew install python@3.12
+          python3.12 -m venv "$RUNNER_TEMP/cryptoenv"
           "$RUNNER_TEMP/cryptoenv/bin/pip" install --quiet cryptography==50.0.1
-      - name: Decrypt exact release inputs
+          echo "$RUNNER_TEMP/cryptoenv/bin" >> "$GITHUB_PATH"
+          mkdir "$RUNNER_TEMP/source" "$RUNNER_TEMP/output" "$RUNNER_TEMP/encrypted"
+      - name: Authenticate segments and verify source
         env:
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
-          from io import BytesIO
+          python - <<'PY'
+          import hashlib, json, os, zipfile
           from pathlib import Path
-          from zipfile import ZipFile
-          from urllib.request import Request,urlopen
+          from urllib.request import Request, urlopen
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          import hashlib,json,os
-          app=os.environ['APP_KEY']
-          repo=os.environ['GITHUB_REPOSITORY']
-          sha=os.environ['GITHUB_SHA']
-          api='https://api.github.com/repos/'+repo+'/git/trees/'+sha+'?recursive=1'
-          req=Request(api,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json'})
-          with urlopen(req,timeout=60) as response:tree=json.load(response)
-          assert not tree.get('truncated',False)
-          files={v['path']:v['sha'] for v in tree['tree'] if v['type']=='blob'}
-          cipher=AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
-          def download(name):
-              with urlopen('https://raw.githubusercontent.com/'+repo+'/'+sha+'/'+name,timeout=180) as response:data=response.read()
-              expected=hashlib.sha1(b'blob '+str(len(data)).encode()+b'\x00'+data).hexdigest()
-              assert expected==files[name],'Git object identity mismatch'
-              return data
-          segments=sorted(p for p in files if p.startswith('apple-port/'+app+'/') and p.endswith('.aesgcm'))
-          assert segments,'No verified encrypted game segments'
-          root=Path(os.environ['RUNNER_TEMP'])/'apple-source'
-          root.mkdir()
-          base=root.parent/'base.zip'
-          with base.open('wb') as output:
-              for index,name in enumerate(segments):
-                  assert Path(name).stem==f'{index:03d}'
-                  encrypted=download(name)
-                  output.write(cipher.decrypt(encrypted[:12],encrypted[12:],f'{app}:{index}'.encode()))
-          encrypted=download('apple-port/store-release/snake-sdk27-build19-overlay.aesgcm')
-          patch=cipher.decrypt(encrypted[:12],encrypted[12:],b'snake-store-sdk27-build19-20261119')
-          for layer in [ZipFile(base),ZipFile(BytesIO(patch))]:
-              with layer:
-                  for name in layer.namelist():assert (root/name).resolve().is_relative_to(root.resolve())
-                  layer.extractall(root)
-          expected=json.loads((root/'release/expected-game-hashes.json').read_text())[app]
-          game=root/'Apps'/app/'game'
-          actual={p.relative_to(game).as_posix():hashlib.file_digest(p.open('rb'),'sha256').hexdigest() for p in game.rglob('*') if p.is_file()}
-          assert expected and actual==expected,'Frozen game content did not match approved source'
-          candidate=json.loads((root/'release/snake-sdk27-candidate.json').read_bytes())
-          native_manifest={'Apps/'+app+'/game/'+name: value for name,value in actual.items()}
-          manifest=hashlib.sha256(json.dumps(native_manifest,sort_keys=True,separators=(',',':')).encode()).hexdigest()
-          assert len(actual)==122 and manifest==candidate['game_manifest_sha256']
-          settings=json.loads((root/'project.json').read_bytes())['targets']['MyPetSnake-iOS']['settings']['base']
-          assert (settings['PRODUCT_BUNDLE_IDENTIFIER'],settings['MARKETING_VERSION'],settings['CURRENT_PROJECT_VERSION']) == ('com.mypetsnake.game','1.16','19')
-          for name,expected_hash in candidate['unchanged_native_and_ios_icon_files'].items():
-              with (root/name).open('rb') as f:
-                  assert hashlib.file_digest(f,'sha256').hexdigest()==expected_hash
-          print(app+': build 19, frozen gameplay, native Swift and iOS icons verified.')
+          root = Path(os.environ['RUNNER_TEMP'])
+          src = root/'source'
+          key = os.environ['APP_KEY']
+          api = 'https://api.github.com/repos/' + os.environ['GITHUB_REPOSITORY'] + '/git/'
+          def get(route, kind='json'):
+              req = Request(api+route, headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],
+                                                'Accept':'application/vnd.github.'+kind})
+              with urlopen(req, timeout=180) as response:
+                  return response.read()
+          tree = json.loads(get('trees/'+os.environ['GITHUB_SHA']+'?recursive=1'))
+          if tree.get('truncated'): raise ValueError('Incomplete tree')
+          prefix = f'apple-port/pets-20261228/{key}/'
+          parts = sorted((item['path'], item['sha']) for item in tree['tree']
+                         if item['path'].startswith(prefix) and item['path'].endswith('.aesgcm'))
+          cipher = AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
+          overlay = root/'overlay.zip'
+          with overlay.open('wb') as stream:
+              for i, (path, sha) in enumerate(parts):
+                  if path != prefix+f'{i:03d}.aesgcm': raise ValueError(path)
+                  data = get('blobs/'+sha, 'raw+json')
+                  stream.write(cipher.decrypt(data[:12], data[12:], f'pets-20261228:{key}:{i}'.encode()))
+          def digest(path):
+              with path.open('rb') as file:
+                  return hashlib.file_digest(file,'sha256').hexdigest()
+          if digest(overlay) != json.loads(os.environ['PINS'])[key]: raise ValueError('Overlay pin')
+          with zipfile.ZipFile(overlay) as archive:
+              for name in archive.namelist():
+                  if not (src/name).resolve().is_relative_to(src.resolve()): raise ValueError(name)
+              archive.extractall(src)
+          receipt = json.loads((src/'receipt.json').read_bytes())
+          files = {p.relative_to(src).as_posix():digest(p) for p in src.rglob('*')
+                   if p.is_file() and p != src/'receipt.json'}
+          if files != receipt['files'] or receipt['key'] != key: raise ValueError('Project pins')
+          if receipt['app'] != json.loads((src/'apps.json').read_bytes())[key]: raise ValueError(key)
+          if files['www/index.html'] != receipt['html_sha256']: raise ValueError('HTML pin')
+          if files['Assets.xcassets/AppIcon.appiconset/Icon.png'] != receipt['catalog_icon_sha256']:
+              raise ValueError('Icon pin')
           PY
-      - name: Sign validate and upload release candidate
-        env:
-          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
-          APPLE_INSTALLER_P12: ${{ secrets.APPLE_INSTALLER_P12 }}
-          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
-          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
-          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
-          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
-        run: python3 "$RUNNER_TEMP/apple-source/release/build_release.py"
-      - name: Encrypt packages and diagnostics
+      - name: Generate project and exercise three simulators
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/source"
+          xcodegen generate --spec project.yml
+          python - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          key = os.environ['APP_KEY']
+          sim = ['xcrun','simctl']
+          models = {m['name']:m['identifier'] for m in json.loads(subprocess.check_output(
+                    sim+['list','devicetypes','-j']))['devicetypes']}
+          choices = {'small':['iPhone 16e','iPhone 17e','iPhone SE (3rd generation)','iPhone 16'],
+                     'large':['iPhone 17 Pro Max','iPhone 18 Pro Max','iPhone 16 Pro Max'],
+                     'tablet':[name for name in models if name.startswith('iPad')]}
+          failures = []
+          for size, names in choices.items():
+              for name in names:
+                  if name not in models: continue
+                  result = subprocess.run(sim+['create',key+'-'+size,models[name],
+                                          'com.apple.CoreSimulator.SimRuntime.iOS-27-2'],
+                                          text=True,capture_output=True)
+                  if result.returncode == 0:
+                      device = result.stdout.strip()
+                      break
+              else:
+                  failures.append(size)
+                  continue
+              bundle = root/(size+'.xcresult')
+              shots = root/'output'/(key+'-'+size)
+              try:
+                  subprocess.run(sim+['bootstatus',device,'-b'],check=True,timeout=240)
+                  subprocess.run(['xcodebuild','test','-project','Pets.xcodeproj','-scheme',key,
+                                  '-destination','platform=iOS Simulator,id='+device,
+                                  '-derivedDataPath',root/'Derived','-parallel-testing-enabled','NO',
+                                  '-resultBundlePath',bundle,'CODE_SIGNING_ALLOWED=NO'],check=True,timeout=900)
+              except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
+                  failures.append(size)
+              finally:
+                  subprocess.run(sim+['shutdown',device],capture_output=True)
+                  subprocess.run(sim+['delete',device],capture_output=True)
+                  if bundle.exists():
+                      subprocess.run(['xcrun','xcresulttool','export','attachments','--path',bundle,
+                                      '--output-path',shots])
+                  if sum(p.suffix.lower() in ('.png','.jpeg','.jpg','.heic') for p in shots.rglob('*')) < 4:
+                      failures.append(size+' attachments')
+          if failures: raise RuntimeError(failures)
+          PY
+      - name: Encrypt screenshots
         if: always()
         env:
           IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
         run: |
-          set -euo pipefail
-          if [[ ! -x "$RUNNER_TEMP/cryptoenv/bin/python" ]]; then exit 0; fi
-          "$RUNNER_TEMP/cryptoenv/bin/python" - <<'PY'
+          python - <<'PY'
+          import os, shutil
           from pathlib import Path
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          import os
-          root=Path(os.environ['RUNNER_TEMP'])
-          dest=root/'encrypted-release'
-          dest.mkdir(exist_ok=True)
-          cipher=AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
-          for p in (root/'release-output').glob('*'):
-              if p.is_file():
-                  nonce=os.urandom(12)
-                  (dest/(p.name+'.aesgcm')).write_bytes(nonce+cipher.encrypt(nonce,p.read_bytes(),None))
+          root = Path(os.environ['RUNNER_TEMP'])
+          for folder in (root/'output').glob('*'):
+              path = Path(shutil.make_archive(str(folder),'zip',folder))
+              nonce = os.urandom(12)
+              cipher = AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
+              (root/'encrypted'/(path.name+'.aesgcm')).write_bytes(nonce+cipher.encrypt(nonce,path.read_bytes(),None))
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: ${{ matrix.app }}-build19-sdk27-encrypted
-          path: ${{ runner.temp }}/encrypted-release/*.aesgcm
+          name: pets-${{ matrix.app }}-screens-encrypted
+          path: ${{ runner.temp }}/encrypted/*.aesgcm
+          retention-days: 3
+          if-no-files-found: error
+      - name: Archive, sign, export and verify
+        env:
+          APPLE_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
+          APPLE_STORE_CONNECT_KEY_ID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
+          APPLE_STORE_CONNECT_ISSUER_ID: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
+          UPLOAD: ${{ inputs.upload }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/source"
+          python - <<'PY'
+          import hashlib, json, os, plistlib, subprocess, tempfile, zipfile
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          key = os.environ['APP_KEY']
+          receipt = json.loads(Path('receipt.json').read_bytes())
+          app = receipt['app']
+          team = 'S5763GXRG9'
+          archive = root/(key+'.xcarchive')
+          export = root/'export'
+          options = root/'options.plist'
+          options.write_bytes(plistlib.dumps(dict(method='app-store-connect',destination='export',
+                              signingStyle='automatic',teamID=team,manageAppVersionAndBuildNumber=False)))
+          def check(info, html):
+              expected = {'CFBundleIdentifier':app['bundle'],'CFBundleShortVersionString':app['version'],
+                          'CFBundleVersion':app['build'],'DTSDKName':'iphoneos27.2'}
+              for field,value in expected.items():
+                  if info.get(field) != value: raise ValueError(field)
+              if sorted(info['UIDeviceFamily']) != [1,2]: raise ValueError('Device families')
+              if hashlib.sha256(html).hexdigest() != receipt['html_sha256']: raise ValueError('HTML pin')
+          with tempfile.TemporaryDirectory(dir=root) as temp:
+              kid = os.environ['APPLE_STORE_CONNECT_KEY_ID']
+              issuer = os.environ['APPLE_STORE_CONNECT_ISSUER_ID']
+              keys = Path(temp)/'private_keys'
+              keys.mkdir(mode=0o700)
+              pem = keys/('AuthKey_'+kid+'.p8')
+              pem.write_text(os.environ.pop('APPLE_STORE_CONNECT_PRIVATE_KEY'))
+              pem.chmod(0o600)
+              auth = ['-allowProvisioningUpdates','-authenticationKeyPath',pem,
+                      '-authenticationKeyID',kid,'-authenticationKeyIssuerID',issuer]
+              subprocess.check_call(['xcodebuild','-project','Pets.xcodeproj','-scheme',key,
+                                     '-configuration','Release','-destination','generic/platform=iOS',
+                                     '-archivePath',archive,*auth,'archive'])
+              product = archive/'Products'/'Applications'/(key+'.app')
+              subprocess.check_call(['codesign','--verify','--deep','--strict',product])
+              check(plistlib.loads((product/'Info.plist').read_bytes()),(product/'www/index.html').read_bytes())
+              subprocess.check_call(['xcodebuild','-exportArchive','-archivePath',archive,
+                                     '-exportPath',export,'-exportOptionsPlist',options,*auth])
+              package, = export.glob('*.ipa')
+              with zipfile.ZipFile(package) as z:
+                  prefix = f'Payload/{key}.app/'
+                  if [n for n in z.namelist() if n.startswith(prefix+'www/') and not n.endswith('/')] != [prefix+'www/index.html']:
+                      raise ValueError('Web content')
+                  check(plistlib.loads(z.read(prefix+'Info.plist')),z.read(prefix+'www/index.html'))
+              package.rename(root/(key+'.ipa'))
+              if os.environ['UPLOAD'] == 'true':
+                  os.environ['API_PRIVATE_KEYS_DIR'] = str(keys)
+                  for action in ['--validate-app','--upload-app']:
+                      subprocess.check_call(['xcrun','altool',action,'-f',root/(key+'.ipa'),'--type','ios',
+                                             '--apiKey',kid,'--apiIssuer',issuer,'--output-format','json'],cwd=temp)
+          PY
+      - name: Encrypt package
+        if: always()
+        env:
+          IPA_KEY_HEX: ${{ secrets.IPA_KEY_HEX }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          root = Path(os.environ['RUNNER_TEMP'])
+          package = root/(os.environ['APP_KEY']+'.ipa')
+          if package.exists():
+              cipher = AESGCM(bytes.fromhex(os.environ['IPA_KEY_HEX']))
+              nonce = os.urandom(12)
+              (root/(package.name+'.aesgcm')).write_bytes(nonce+cipher.encrypt(nonce,package.read_bytes(),None))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: pets-${{ matrix.app }}-package-encrypted
+          path: ${{ runner.temp }}/*.ipa.aesgcm
           retention-days: 3
           if-no-files-found: ignore
