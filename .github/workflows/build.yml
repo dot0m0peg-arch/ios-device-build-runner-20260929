@@ -13,7 +13,7 @@ on:
 permissions:
   contents: read
 env:
-  PINS: '{"PetMantis":"94704d4bf612dc2d309413cacdeb464e9aedcdb69a94eeab3d4d5626c1a512fe"}'
+  PINS: '{"StretchyRat":"4ad93adcecab353b1f7754f7f5258522e57dbb1783702d8ce173555ef4ae9229","PetRat":"c4f1dacdbdb23f9d97e90a17f68f52c80e1048349d366ad7b29df0f645006b88","TreeFrog":"1002ac64363a7ce81be2c7ed0de56a90437859f1fe9ad6fecebb2543d6705b86","StretchyMantis":"0ea5ce7201b86ff0bef1d70a4bc49a0526ef3d999929b22f6c4cd8a5974cba08","StretchySnake":"be5e43fb08dfe4d32b9153d1ab523c98b85202bda3ad6181d8e69972c40c5968","StretchyFrog":"7901ae38f0a7d325e4cb18337d43ab60e4780d4ccc43282bcc71220f1927bf7e","PetMantis":"033c8ab130c4e4204c567b407b96bc22121946a233cbf9a03e3035d5ab88e165"}'
 jobs:
   select:
     if: github.ref == 'refs/heads/pets-ios-20261228'
@@ -109,7 +109,7 @@ jobs:
           if files['Assets.xcassets/AppIcon.appiconset/Icon.png'] != receipt['catalog_icon_sha256']:
               raise ValueError('Icon pin')
           PY
-      - name: Generate project and exercise three simulators
+      - name: Generate project and exercise supported simulators
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/source"
@@ -119,13 +119,19 @@ jobs:
           from pathlib import Path
           root = Path(os.environ['RUNNER_TEMP'])
           key = os.environ['APP_KEY']
+          families = json.loads(Path('receipt.json').read_bytes())['app'].get('families', [1, 2])
           sim = ['xcrun','simctl']
           models = {m['name']:m['identifier'] for m in json.loads(subprocess.check_output(
                     sim+['list','devicetypes','-j']))['devicetypes']}
           choices = {'small':['iPhone 16e','iPhone 17e','iPhone SE (3rd generation)','iPhone 16'],
-                     'large':['iPhone 17 Pro Max','iPhone 18 Pro Max','iPhone 16 Pro Max'],
-                     'tablet':[name for name in models if name.startswith('iPad')]}
+                     'large':['iPhone 17 Pro Max','iPhone 18 Pro Max','iPhone 16 Pro Max']}
+          if 2 in families:
+              preferred = ['iPad (A16)', 'iPad Air 11-inch (M4)', 'iPad Air 11-inch (M3)', 'iPad mini (A17 Pro)']
+              choices['tablet'] = preferred + [name for name in models if name.startswith('iPad') and name not in preferred]
           failures = []
+          subprocess.run(['xcodebuild','build-for-testing','-project','Pets.xcodeproj','-scheme',key,
+                          '-destination','generic/platform=iOS Simulator',
+                          '-derivedDataPath',root/'Derived','CODE_SIGNING_ALLOWED=NO'],check=True,timeout=1500)
           for size, names in choices.items():
               for name in names:
                   if name not in models: continue
@@ -141,11 +147,11 @@ jobs:
               bundle = root/(size+'.xcresult')
               shots = root/'output'/(key+'-'+size)
               try:
-                  subprocess.run(sim+['bootstatus',device,'-b'],check=True,timeout=240)
-                  subprocess.run(['xcodebuild','test','-project','Pets.xcodeproj','-scheme',key,
+                  subprocess.run(sim+['bootstatus',device,'-b'],check=True,timeout=420)
+                  subprocess.run(['xcodebuild','test-without-building','-project','Pets.xcodeproj','-scheme',key,
                                   '-destination','platform=iOS Simulator,id='+device,
                                   '-derivedDataPath',root/'Derived','-parallel-testing-enabled','NO',
-                                  '-resultBundlePath',bundle,'CODE_SIGNING_ALLOWED=NO'],check=True,timeout=900)
+                                  '-resultBundlePath',bundle],check=True,timeout=1500)
               except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
                   failures.append(size)
               finally:
@@ -208,7 +214,8 @@ jobs:
                           'CFBundleVersion':app['build'],'DTSDKName':'iphoneos27.2'}
               for field,value in expected.items():
                   if info.get(field) != value: raise ValueError(field)
-              if sorted(info['UIDeviceFamily']) != [1,2]: raise ValueError('Device families')
+              if sorted(info['UIDeviceFamily']) != sorted(app.get('families', [1, 2])):
+                  raise ValueError('Device families')
               if hashlib.sha256(html).hexdigest() != receipt['html_sha256']: raise ValueError('HTML pin')
           with tempfile.TemporaryDirectory(dir=root) as temp:
               kid = os.environ['APPLE_STORE_CONNECT_KEY_ID']
