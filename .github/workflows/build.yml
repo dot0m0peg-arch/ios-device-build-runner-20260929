@@ -21,7 +21,7 @@ on:
 permissions:
   contents: read
 env:
-  PINS: '{"TreeFrog":"3a6530feb17bfbdaab15c12dc9db4ce31faf13d31a3c1506d1736d6943526ad5"}'
+  PINS: '{"PetMantis":"98fa995c231b519843971b3d7f94682037af9778de050a95e43cf5f3a3aa79dd"}'
 jobs:
   select:
     if: github.ref == 'refs/heads/pets-ios-20261228'
