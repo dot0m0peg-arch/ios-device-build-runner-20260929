@@ -18,7 +18,7 @@ jobs:
         part: [units, first, tour, large]
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-      PIN: '61752131e8a176f85820c015ec7986da160380b17d4a2aadf46297661989fb69'
+      PIN: 'a3e608b885c871a01c10ecff92f823b9773422f07a6ae27e67f576563349de41'
       MODE: ${{ inputs.mode }}
     steps:
       - name: Prepare
