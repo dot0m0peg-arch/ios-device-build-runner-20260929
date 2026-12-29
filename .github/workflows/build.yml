@@ -11,10 +11,14 @@ jobs:
   check:
     if: github.ref == 'refs/heads/native-check-20261229'
     runs-on: xcode-27
-    timeout-minutes: 75
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [units, first, tour, large]
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-      PIN: 'f4cae8a4dc44d8b6f178c12df71c696456fe87de11f9a3414d27ce14d37379b4'
+      PIN: '61752131e8a176f85820c015ec7986da160380b17d4a2aadf46297661989fb69'
       MODE: ${{ inputs.mode }}
     steps:
       - name: Prepare
@@ -51,7 +55,7 @@ jobs:
               archive.extractall(src)
           PY
       - name: Check
-        run: bash "$RUNNER_TEMP/source/Tools/mac/check.sh" "$RUNNER_TEMP/output" "$MODE" > "$RUNNER_TEMP/output/summary.txt" 2>&1
+        run: bash "$RUNNER_TEMP/source/Tools/mac/check.sh" "$RUNNER_TEMP/output" "$MODE" "${{ matrix.part }}" > "$RUNNER_TEMP/output/summary.txt" 2>&1
       - name: Seal results
         if: always()
         env:
@@ -69,6 +73,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: native-results
+          name: native-results-${{ matrix.part }}
           path: ${{ runner.temp }}/results.aesgcm
           retention-days: 2
