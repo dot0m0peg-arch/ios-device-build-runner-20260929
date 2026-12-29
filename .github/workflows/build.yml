@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 75
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-      PIN: '133a1e7c665c9e16830b832f8d48a63bec3041782e081e4ce07cb39a1d8efa0a'
+      PIN: '8f45ad4c5593286e2eb7ca3e2d4f8564beb4822bf46c9273d35b44a2713abe46'
       MODE: ${{ inputs.mode }}
     steps:
       - name: Prepare
