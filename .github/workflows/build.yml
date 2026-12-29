@@ -11,7 +11,7 @@ on:
         type: boolean
         default: true
       tested_run:
-        description: Run ID with simulator tests
+        description: Run ID with simulator tests, or ipad-<version> when it was tested on the real iPad
         type: string
         default: ''
       upload:
@@ -21,7 +21,7 @@ on:
 permissions:
   contents: read
 env:
-  PINS: '{"StretchyRat":"a3935fa1f8d11e3d1f01e97ac3a5d105e9362c448f2f38e8cc0057dce1f68135"}'
+  PINS: '{"StretchySnake":"4c75393bfafc8fd0838fd33499d0190490ca8a653b859e17a3439d2cfee5cb61","StretchyRat":"f6fb4337d69fa364d16939897b7052d9a8842cd1833f73d9bf3580968ea57172","StretchyFrog":"a3ac5355b7ad8a2a94faa292abde2cfb9519d1ad679201a570ff37d8269ee8eb","StretchyMantis":"c84bf675fca639a828cbc27269a7fc91cc46b1b4166b8e0ac2a736243d3f080f"}'
 jobs:
   select:
     if: github.ref == 'refs/heads/pets-ios-20261228'
@@ -37,7 +37,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, re
-          if os.environ['NEEDS_TESTED_RUN'] == 'true' and not re.fullmatch(r'[1-9][0-9]*', os.environ['TESTED_RUN']):
+          if os.environ['NEEDS_TESTED_RUN'] == 'true' and not re.fullmatch(r'[1-9][0-9]*|ipad-[0-9.]+', os.environ['TESTED_RUN']):
               raise ValueError('Upload needs a tested run')
           keys = list(dict.fromkeys(os.environ['REQUEST'].split()))
           pins = json.loads(os.environ['PINS'])
