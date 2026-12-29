@@ -21,7 +21,7 @@ on:
 permissions:
   contents: read
 env:
-  PINS: '{"StretchySnake":"4c75393bfafc8fd0838fd33499d0190490ca8a653b859e17a3439d2cfee5cb61","StretchyRat":"f6fb4337d69fa364d16939897b7052d9a8842cd1833f73d9bf3580968ea57172","StretchyFrog":"a3ac5355b7ad8a2a94faa292abde2cfb9519d1ad679201a570ff37d8269ee8eb","StretchyMantis":"c84bf675fca639a828cbc27269a7fc91cc46b1b4166b8e0ac2a736243d3f080f"}'
+  PINS: '{"PetRat":"9842ed15021ef5f9c34d931834cd7ec0ed6ee19d5709f9f83905ee608ffcfb12","PetMantis":"561bbb3980c901be13df30dbce1b86f2412741ee466ce27f5086bfbd7473965d"}'
 jobs:
   select:
     if: github.ref == 'refs/heads/pets-ios-20261228'
