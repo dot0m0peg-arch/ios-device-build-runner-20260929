@@ -1,0 +1,145 @@
+name: My Pet Mantis 1.2 review
+on:
+  push:
+    branches: ['mantis-review-1.2-3']
+    paths: ['.github/workflows/mantis-submit.yml']
+permissions:
+  actions: read
+concurrency:
+  group: mantis-review-1-2-3
+  cancel-in-progress: false
+jobs:
+  submit:
+    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/mantis-review-1.2-3' && github.event.before == 'c07e5083c980f7926b46c44b6be9f4566052c74e'
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps:
+      - name: Verify the previous upload run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/"$GITHUB_REPOSITORY"/actions/runs/53342800787 | jq -e '.head_sha == "c07e5083c980f7926b46c44b6be9f4566052c74e" and .conclusion == "success" and .head_branch == "mantis-review-1.2-3"'
+          python3 -m venv "$RUNNER_TEMP/asc"
+          "$RUNNER_TEMP/asc/bin/pip" install -q --only-binary=:all: PyJWT==2.10.1 cryptography==50.0.1
+      - name: Submit the processed iOS build for review
+        env:
+          ISSUER: ${{ secrets.APPLE_STORE_CONNECT_ISSUER_ID }}
+          KID: ${{ secrets.APPLE_STORE_CONNECT_KEY_ID }}
+          SIGN_KEY: ${{ secrets.APPLE_STORE_CONNECT_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/asc/bin/python" - <<'PY'
+          """Submit only the validated update of My Pet Mantis. No game files are read by this step."""
+          import os,time,json,urllib.request,urllib.error,urllib.parse
+          import jwt
+          APP='6853380633'
+          BUNDLE='com.charbej.mypetmantis'
+          VERSION='1.2'
+          BUILD='3'
+          CHANGES='The terrarium loads faster. Switch apps briefly during a hunt or lesson and you can pick up where you left off. Garden visits now show each pet’s color. We also fixed a freeze that could happen when controller access was unavailable.'
+          NOTES='This is a performance and bug-fix update. No account or sign-in is needed. Tap the coin balance to open the Club, then start a hunt or a lesson. Switch to another app briefly and return to resume. Open the journal and choose Garden to visit the other mantises. The game runs offline without ads or in-app purchases.'
+          def check(ok,label):
+              if not ok:raise SystemExit(label)
+          def ref(typ,id):return {'type':typ,'id':id}
+          def rel(typ,id):return {'data':ref(typ,id)}
+          def api(path,method='GET',data=None,**params):
+              check(not path.startswith('/') and '://' not in path,'Invalid path')
+              url='https://api.appstoreconnect.apple.com/v1/'+path
+              if params:url+='?'+urllib.parse.urlencode(params)
+              now=int(time.time())
+              auth=jwt.encode({'iss':os.environ['ISSUER'],'iat':now,'exp':now+300,'aud':'appstoreconnect-v1'},os.environ['SIGN_KEY'],algorithm='ES256',headers={'kid':os.environ['KID'],'typ':'JWT'})
+              req=urllib.request.Request(url,data=json.dumps({'data':data}).encode() if data is not None else None,headers={'Authorization':'Bearer '+auth,'Content-Type':'application/json'},method=method)
+              try:
+                  with urllib.request.urlopen(req,timeout=45) as resp:
+                      if resp.status==204:return None
+                      obj=json.load(resp)
+                      check(not (obj.get('links') or {}).get('next'),'Unexpected pagination')
+                      return obj.get('data')
+              except urllib.error.HTTPError as ex:
+                  if method=='GET' and ex.code==404 and path.rsplit('/',1)[-1] in ('build','appStoreReviewDetail'):return None
+                  codes=[]
+                  try:codes=[str(x.get('code'))[:100] for x in json.load(ex).get('errors',[])][:3]
+                  except ValueError:pass
+                  raise SystemExit('Apple request failed: '+method+' '+path.split('/')[0]+' '+str(ex.code)+' '+','.join(codes)) from None
+          def ident(typ,id):return {'type':typ,'id':id}
+          def one(lst,label):
+              check(len(lst)==1,label)
+              return lst[0]
+          def run():
+              check(api('apps/'+APP)['attributes']['bundleId']==BUNDLE,'App mismatch')
+              versions=api(f'apps/{APP}/appStoreVersions',**{'filter[platform]':'IOS','limit':50})
+              check(any(v['attributes']['versionString']=='1.1' and v['attributes']['appStoreState'] in ('READY_FOR_SALE','READY_FOR_DISTRIBUTION') for v in versions),'The live version has changed')
+              drafts=[v for v in versions if v['attributes']['versionString']==VERSION]
+              check(len(drafts)<=1,'Ambiguous update')
+              if drafts:
+                  check(drafts[0]['attributes']['appStoreState']=='PREPARE_FOR_SUBMISSION' and drafts[0]['attributes']['releaseType']=='AFTER_APPROVAL','Existing update requires review')
+              else:check(len(versions)==1,'Unexpected version history')
+              def submissions():
+                  return api(f'apps/{APP}/reviewSubmissions',limit=50)
+              active={'READY_FOR_REVIEW','WAITING_FOR_REVIEW','IN_REVIEW','UNRESOLVED_ISSUES','COMPLETING','CANCELING'}
+              check(not any(v['attributes']['state'] in active for v in submissions()),'Another submission is open')
+              for i in range(31):
+                  builds=api('builds',**{'filter[app]':APP,'filter[version]':BUILD,'limit':10})
+                  if builds:
+                      b=one(builds,'Build mismatch')
+                      state=b['attributes']['processingState']
+                      check(state in ('PROCESSING','VALID'),'Build processing failed')
+                      if state=='VALID':
+                          check(not b['attributes']['expired'],'Expired build')
+                          break
+                  if i==0:print('Waiting for Apple processing',flush=True)
+                  time.sleep(30)
+              else:raise SystemExit('Processing still pending')
+              check(api('builds/'+b['id']+'/app')['id']==APP,'Wrong app')
+              pre=api('builds/'+b['id']+'/preReleaseVersion')['attributes']
+              check(pre['platform']=='IOS' and pre['version']==VERSION,'Version mismatch')
+              print('App, version and processed build verified',flush=True)
+              v=drafts[0] if drafts else api('appStoreVersions','POST',dict(type='appStoreVersions',attributes=dict(platform='IOS',versionString=VERSION,releaseType='AFTER_APPROVAL'),relationships={'app':rel('apps',APP)}))
+              vid=v['id']; path='appStoreVersions/'+vid
+              check(v['attributes']['versionString']==VERSION,'Unexpected version')
+              current=api(path+'/build')
+              check(not current or current['id']==b['id'],'Different build attached')
+              if not current:api(path+'/relationships/build','PATCH',ref('builds',b['id']))
+              check(api(path+'/build')['id']==b['id'],'Build verification failed')
+              locales=api(path+'/appStoreVersionLocalizations',limit=50)
+              check(locales and all(l['attributes']['locale'].startswith('en-') for l in locales),'Unexpected languages')
+              for loc in locales:
+                  check(loc['attributes'].get('whatsNew') in (None,'',CHANGES),'Different release notes exist')
+                  api('appStoreVersionLocalizations/'+loc['id'],'PATCH',dict(**ident('appStoreVersionLocalizations',loc['id']),attributes={'whatsNew':CHANGES}))
+              review=api(path+'/appStoreReviewDetail')
+              if review is None:
+                  previous=one([x for x in versions if x['attributes']['versionString']=='1.1'],'No prior release')
+                  oldinfo=api('appStoreVersions/'+previous['id']+'/appStoreReviewDetail')['attributes']
+                  contact={k:oldinfo[k] for k in ['contactFirstName','contactLastName','contactPhone','contactEmail']}
+                  check(all(contact.values()) and not oldinfo.get('demoAccountRequired'),'Missing contact')
+                  review=api('appStoreReviewDetails','POST',dict(type='appStoreReviewDetails',attributes=dict(**contact,notes=NOTES,demoAccountRequired=False),relationships={'appStoreVersion':rel('appStoreVersions',vid)}))
+              info=review['attributes']
+              check(not info.get('demoAccountRequired') and all(info.get(k) for k in ['contactFirstName','contactLastName','contactEmail','contactPhone']),'Check review contact')
+              old=info.get('notes') or ''
+              if old and old!=NOTES:
+                  previous=one([x for x in versions if x['attributes']['versionString']=='1.1'],'No prior release')
+                  prior=api('appStoreVersions/'+previous['id']+'/appStoreReviewDetail')
+                  check(prior and old==prior['attributes'].get('notes'),'Review notes changed')
+              api('appStoreReviewDetails/'+review['id'],'PATCH',dict(**ident('appStoreReviewDetails',review['id']),attributes={'notes':NOTES}))
+              check(api(path+'/appStoreReviewDetail')['attributes']['notes']==NOTES,'Review notes not ready')
+              check(all(l['attributes']['whatsNew']==CHANGES for l in api(path+'/appStoreVersionLocalizations',limit=50)),'Release notes not ready')
+              check(api(path)['attributes']['releaseType']=='AFTER_APPROVAL','Release mode changed')
+              check(not any(x['attributes']['state'] in active for x in submissions()),'Concurrent review submission')
+              print('Version, release mode, build and metadata verified',flush=True)
+              sub=api('reviewSubmissions','POST',dict(type='reviewSubmissions',attributes={'platform':'IOS'},relationships={'app':rel('apps',APP)}))
+              sid=sub['id']
+              item=api('reviewSubmissionItems','POST',dict(type='reviewSubmissionItems',relationships={'reviewSubmission':rel('reviewSubmissions',sid),'appStoreVersion':rel('appStoreVersions',vid)}))
+              only=one(api(f'reviewSubmissions/{sid}/items'),'Unexpected review items')
+              check(only['id']==item['id'],'Review item mismatch')
+              check(api(path+'/build')['id']==b['id'],'Build changed before submission')
+              submitted=api('reviewSubmissions/'+sid,'PATCH',dict(**ident('reviewSubmissions',sid),attributes={'submitted':True}))
+              print('Submission state',submitted['attributes']['state'],flush=True)
+              for i in range(8):
+                  v=api(path)['attributes']
+                  print('Version',v['versionString'],'status',v['appStoreState'],'release',v['releaseType'],flush=True)
+                  if v['appStoreState'] in ('WAITING_FOR_REVIEW','IN_REVIEW','READY_FOR_SALE','READY_FOR_DISTRIBUTION','PENDING_DEVELOPER_RELEASE','PROCESSING_FOR_APP_STORE'):return
+                  time.sleep(8)
+              raise SystemExit('Check submission in App Store Connect')
+          if __name__=='__main__':run()
+          PY
