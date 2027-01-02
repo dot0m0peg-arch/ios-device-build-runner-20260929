@@ -10,9 +10,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   submit:
-    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/mantis-review-1.2-3' && github.event.before == 'c07e5083c980f7926b46c44b6be9f4566052c74e'
+    if: github.repository == 'dot0m0peg-arch/ios-device-build-runner-20260929' && github.ref == 'refs/heads/mantis-review-1.2-3' && github.event.before == '70acce485a1147d07a7ac56442f0db79d43d9dd5'
     runs-on: ubuntu-latest
-    timeout-minutes: 24
+    timeout-minutes: 65
     steps:
       - name: Verify the previous upload run
         env:
@@ -79,8 +79,8 @@ jobs:
                   return api(f'apps/{APP}/reviewSubmissions',limit=50)
               active={'READY_FOR_REVIEW','WAITING_FOR_REVIEW','IN_REVIEW','UNRESOLVED_ISSUES','COMPLETING','CANCELING'}
               check(not any(v['attributes']['state'] in active for v in submissions()),'Another submission is open')
-              for i in range(31):
-                  builds=api('builds',**{'filter[app]':APP,'filter[version]':BUILD,'limit':10})
+              for i in range(56):
+                  builds=[x for x in api('builds',**{'filter[app]':APP,'limit':50}) if x['attributes']['version']==BUILD]
                   if builds:
                       b=one(builds,'Build mismatch')
                       state=b['attributes']['processingState']
@@ -88,8 +88,24 @@ jobs:
                       if state=='VALID':
                           check(not b['attributes']['expired'],'Expired build')
                           break
-                  if i==0:print('Waiting for Apple processing',flush=True)
-                  time.sleep(30)
+                  if i%5==0:
+                      print('Build processing' if builds else 'Build not yet listed',flush=True)
+                      try:uploads=api('apps/'+APP+'/buildUploads',limit=50)
+                      except SystemExit:uploads=[]
+                      for upload in uploads:
+                          ua=upload['attributes']
+                          if ua.get('cfBundleVersion')!=BUILD or ua.get('cfBundleShortVersionString')!=VERSION:continue
+                          state=ua.get('state') or {}
+                          if isinstance(state,dict):
+                              value=state.get('state')
+                              if value in ('PROCESSING','COMPLETE','FAILED','AWAITING_UPLOAD','UPLOADING','VALID','INVALID'):
+                                  print('Apple upload state',value,flush=True)
+                              if value in ('INVALID','FAILED'):
+                                  for e in (state.get('errors') or [])[:4]:
+                                      code=str(e.get('code',''))[:56]
+                                      if all(c.isalnum() or c in '_-.' for c in code):print('Error code',code,flush=True)
+                                  raise SystemExit('Apple marked the upload invalid')
+                  time.sleep(60)
               else:raise SystemExit('Processing still pending')
               check(api('builds/'+b['id']+'/app')['id']==APP,'Wrong app')
               pre=api('builds/'+b['id']+'/preReleaseVersion')['attributes']
